@@ -5,7 +5,7 @@ import yaml
 
 TRANS = {'fade_in', 'fade_out', 'wipe_in', 'wipe_out'}
 COMMON = {'id', 'type', 'position', 'shift', 'z', 'scale', 'opacity', 'in', 'out', 'blend', 'rotation', 'blur', 'shadow', 'mask', 'filter',
-          'matte', 'effects', 'parent', 'anchor', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'perspective_origin', 'backface',
+          'matte', 'popout', 'physics', 'shatter', 'effects', 'parent', 'anchor', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'perspective_origin', 'backface',
           'corner_pin', 'blur_space', 'visible', 'echo', 'posterize', 'clip_effects'} | TRANS
 MATTES = ('alpha', 'alpha_inverted', 'luma', 'luma_inverted')
 BLENDS = {'normal', 'multiply', 'screen', 'overlay', 'soft-light', 'add', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light',
@@ -13,7 +13,7 @@ BLENDS = {'normal', 'multiply', 'screen', 'overlay', 'soft-light', 'add', 'darke
           # AE stencils: everything under the layer (in its group / comp) shows only where the layer is — or is not
           'stencil-alpha', 'stencil-luma', 'silhouette-alpha', 'silhouette-luma'}
 TYPES = {
-    'camera': {'id', 'type', 'position', 'target', 'zoom', 'focus', 'aperture', 'max_blur', 'in', 'out'},
+    'camera': {'id', 'type', 'position', 'target', 'deadzone', 'max_speed', 'max_accel', 'zoom', 'focus', 'focus_target', 'focus_lag', 'breathing', 'aperture', 'max_blur', 'bokeh', 'in', 'out'},
     'adjustment': COMMON | {'size', 'radius'},
     'solid': COMMON | {'color', 'size'},
     'image': COMMON | {'src', 'size', 'crop', 'grade', 'flip', 'seq_offset', 'tile', 'tile_scale', 'tile_offset', 'cutout'},
@@ -33,25 +33,25 @@ TYPES = {
     'emitter': COMMON | {'size', 'seed', 'prewarm', 'emit', 'particle', 'forces', 'collide', 'links'},
     'plexus': COMMON | {'size', 'seed', 'points', 'links', 'triangles', 'turn', 'lens', 'fade'},
     'svg': COMMON | {'src', 'size', 'color', 'trim', 'stroke_width'},                       # a vector picture from a file (kadr/svg.py)
-    'puppet': COMMON | {'src', 'cutout', 'pins', 'mesh'},            # a picture bent by pins (kadr/puppet.py)
+    'puppet': COMMON | {'src', 'cutout', 'pins', 'mesh', 'ik', 'rigid', 'limbs', 'chains', 'face', 'pose', 'takes'},  # a picture bent by pins (kadr/puppet.py)
     'chart': COMMON | {'size', 'kind', 'data', 'src', 'columns', 'progress', 'stagger', 'color', 'colors', 'range', 'axis', 'labels', 'values', 'font', 'weight',
                        'width', 'dots', 'smooth', 'head', 'fill', 'gap', 'round', 'hole', 'legend'},   # bars, a line, a pie from numbers (kadr/chart.py)
     # sound as a picture (kadr/sound.py): its frequencies as bars, its own curve
     'spectrum': COMMON | {'size', 'audio', 'bands', 'range', 'axis', 'shape', 'mirror', 'symmetric', 'ring', 'gap', 'round', 'color', 'width', 'gain', 'db', 'fall', 'floor'},
     'wave': COMMON | {'size', 'audio', 'window', 'span', 'shape', 'bars', 'gap', 'round', 'color', 'played', 'width', 'gain', 'norm', 'mirror', 'ring'},
     # a 3D scene drawn by the core (kadr/scene3d.py): from a file or written here from simple bodies
-    'scene3d': COMMON | {'size', 'src', 'clip', 'scene', 'samples', 'time', 'look', 'nodes', 'camera', 'cuts', 'rig', 'lights', 'materials'},
+    'scene3d': COMMON | {'size', 'src', 'clip', 'scene', 'samples', 'time', 'look', 'nodes', 'camera', 'cuts', 'rig', 'lights', 'materials', 'use_film_lights', 'occlude_by'},
     'captions': {'id', 'type', 'position', 'opacity', 'in', 'out', 'font', 'weight', 'features', 'size', 'color', 'highlight', 'max_chars', 'lines',
                  'line_height', 'shadow', 'fade_in', 'fade_out'},
 }
 from . import safe as _safe
 LAYER_REF_PROPS = {'x', 'y', 'w', 'h', 'ink_h', 'left', 'right', 'top', 'bottom', 'ink_top', 'ink_bottom',
-                   'world', 'at', 'start', 'end', 'out', 'in_', 'vx', 'vy', 'vz', 'speed',
+                   'world', 'at', 'start', 'end', 'out', 'in_', 'vx', 'vy', 'vz', 'speed', 'point', 'pin',
                    'word_x', 'word_y', 'word_w', 'word_h', 'word_left', 'word_right', 'word_top', 'word_bottom',
                    'word_pos', 'word_size', 'word_box', 'path_pos', 'path_x', 'path_y', 'path_angle'}
 _safe.ATTRS |= {k for keys in TYPES.values() for k in keys if k.isidentifier()} | LAYER_REF_PROPS      # layer("id").anything a layer can have
-FILM_KEYS = {'size', 'fps', 'duration', 'background', 'words', 'words_of', 'audio', 'loudness', 'style', 'root', 'plugins', 'motion_blur', 'vars', 'poses', 'safe', 'avoid', 'avoid_faces', 'pacing'}
-AUDIO_KEYS = {'id', 'src', 'at', 'peak_at', 'from', 'to', 'segments', 'crossfade', 'speed', 'volume', 'loudness', 'max_gain', 'role', 'duck', 'duck_eq', 'duck_music', 'fade_in', 'fade_out', 'audio_filter', 'mute'}
+FILM_KEYS = {'size', 'fps', 'duration', 'background', 'words', 'words_of', 'audio', 'loudness', 'style', 'root', 'plugins', 'motion_blur', 'color_space', 'filmic', 'room', 'foley', 'vars', 'poses', 'events', 'lights', 'safe', 'avoid', 'avoid_faces', 'pacing'}
+AUDIO_KEYS = {'id', 'src', 'at', 'peak_at', 'from', 'to', 'segments', 'crossfade', 'speed', 'volume', 'loudness', 'max_gain', 'role', 'duck', 'duck_eq', 'duck_music', 'fade_in', 'fade_out', 'audio_filter', 'mute', 'pan', 'pan_to', 'room'}
 SIDES = {'left', 'right', 'top', 'bottom'}
 SHADOW = dict(blur=6.0, offset=(0.0, 2.0), opacity=0.7, color=(0, 0, 0))
 PATH_ITEM = {'shape', 'size', 'radius', 'points', 'd', 'closed', 'at', 'op', 'text', 'font', 'weight', 'features', 'font_size', 'tracking',
@@ -69,7 +69,7 @@ def _flat_pts(v):
             return [float(c) for q in x for c in q]
         return x
     if isinstance(v, dict):
-        return {k: ({**x, 'v': f(x.get('v'))} if isinstance(x, dict) else f(x)) if k != 'ease' else x for k, x in v.items()}
+        return {k: ({**x, 'v': f(x.get('v'))} if isinstance(x, dict) else f(x)) if k not in ('ease', 'arc', 'bounces', 'bounce_decay') else x for k, x in v.items()}
     return f(v)
 
 
@@ -196,9 +196,89 @@ def thousands(n):
     return f'{int(round(n)):,}'.replace(',', ' ')
 
 
+def _eval_ballistic_seg(u, v0, v1, arc_spec, bounces=0, decay=0.45):
+    """Interpolate from `v0` to `v1` at segment progress `u` in [0, 1] with parabolic apex lift `arc_spec`
+    (positive scalar lifts upward in screen Y: `-4*H*q*(1-q)`, or vector `[ax, ay]` adds `+4*a*q*(1-q)`)
+    and optional Newtonian floor/table `bounces` decaying in height by `decay` and duration by `sqrt(decay)`."""
+    is_tup = isinstance(v0, (list, tuple))
+    if arc_spec is None:
+        return tuple(a + (b - a) * u for a, b in zip(v0, v1)) if is_tup else (v0 + (v1 - v0) * u)
+    if is_tup:
+        n = len(v0)
+        if isinstance(arc_spec, (list, tuple)):
+            avec = tuple(float(arc_spec[i]) if i < len(arc_spec) else 0.0 for i in range(n))
+        else:
+            # Scalar `arc: 160` on [x, y] (or [x, y, z]) lifts Y upward on screen (-160 px at apex)
+            h = float(arc_spec)
+            avec = tuple((-h if i == 1 else 0.0) for i in range(n))
+    else:
+        avec = -float(arc_spec[0] if isinstance(arc_spec, (list, tuple)) else arc_spec)
+    B = max(0, int(bounces or 0))
+    if B == 0:
+        p = 4.0 * u * (1.0 - u)
+        if is_tup:
+            return tuple(a + (b - a) * u + c * p for a, b, c in zip(v0, v1, avec))
+        return float(v0 + (v1 - v0) * u + avec * p)
+    d = max(0.02, min(0.92, float(decay)))
+    r = math.sqrt(d)
+    weights = [r ** b for b in range(B + 1)]
+    W = sum(weights)
+    s = min(W, max(0.0, u * W))
+    cur = 0.0
+    b_idx, q = B, 1.0
+    for bi, wb in enumerate(weights):
+        if s <= cur + wb + 1e-12 or bi == B:
+            b_idx = bi
+            q = min(1.0, max(0.0, (s - cur) / max(wb, 1e-12)))
+            break
+        cur += wb
+    p = 4.0 * q * (1.0 - q) * (d ** b_idx)
+    if is_tup:
+        out = []
+        for i, (a, b, c) in enumerate(zip(v0, v1, avec)):
+            if abs(c) > 1e-9:
+                # Along the bounce axis, main flight (b=0) lands on `b` at q=1, then rebounds off `b` B times
+                base = (a + (b - a) * q) if b_idx == 0 else b
+                out.append(base + c * p)
+            else:
+                out.append(a + (b - a) * u)
+        return tuple(out)
+    base = (v0 + (v1 - v0) * q) if b_idx == 0 else v1
+    return float(base + avec * p)
+
+
+def _bounce_impact_times(t0, t1, bounces, decay=0.45):
+    B = max(0, int(bounces or 0))
+    if B <= 0 or t1 <= t0:
+        return ()
+    d = max(0.02, min(0.92, float(decay)))
+    r = math.sqrt(d)
+    weights = [r ** b for b in range(B + 1)]
+    W = sum(weights)
+    out, acc = [], 0.0
+    for wb in weights[:-1]:
+        acc += wb
+        out.append(t0 + (t1 - t0) * (acc / W))
+    out.append(t1)
+    return tuple(out)
+
+
+def ballistic(t, t0, p0, t1, p1, arc=160.0, bounces=0, decay=0.45):
+    """Closed-form parabolic flight & multi-bounce helper for YAML formulas: `=ballistic(t, 0.4, [200, 900], 1.2, [820, 1200], 180, 2)`."""
+    if t <= t0 or t1 <= t0:
+        return tuple(float(c) for c in p0) if isinstance(p0, (list, tuple)) else float(p0)
+    if t >= t1:
+        return tuple(float(c) for c in p1) if isinstance(p1, (list, tuple)) else float(p1)
+    u = (float(t) - float(t0)) / (float(t1) - float(t0))
+    v0 = tuple(float(c) for c in p0) if isinstance(p0, (list, tuple)) else float(p0)
+    v1 = tuple(float(c) for c in p1) if isinstance(p1, (list, tuple)) else float(p1)
+    return _eval_ballistic_seg(u, v0, v1, arc, bounces, decay)
+
+
 EXPR_ENV = {k: getattr(math, k) for k in dir(math) if not k.startswith('_')}
 EXPR_ENV.update(abs=abs, min=min, max=max, round=round, int=int, str=str, clamp=lambda x, a, b: max(a, min(b, x)), wiggle=wiggle,
-                spring=spring, wob=wob, iv=iv, ease=lambda kind, u: ease(min(1.0, max(0.0, u)), kind), thousands=thousands)
+                spring=spring, wob=wob, iv=iv, ballistic=ballistic,
+                ease=lambda kind, u: ease(min(1.0, max(0.0, u)), kind), thousands=thousands)
 
 
 def _sound():
@@ -296,6 +376,15 @@ class LayerRef:
                     return (px_, py_)
                 return {'path_x': px_, 'path_y': py_, 'path_angle': ang_}[_n]
             return _pfn
+        if name == 'point':
+            from .render import layer_point_world
+            return lambda x=None, y=None, _L=L, _t=t, _f=self._film: \
+                layer_point_world(_f, _L, _t, at=(float(x), float(y)) if x is not None and y is not None else None)
+        if name == 'pin':
+            if L['type'] != 'puppet':
+                raise ValueError(f'pin() работает только у слоя type: puppet (а «{L["id"]}» — {L["type"]})')
+            from . import puppet
+            return lambda pname, _L=L, _t=t, _f=self._film: puppet.pin_world(_f, _L, str(pname), _t)
         if name in ('in_', 'start'):
             return L['in']
         if name in ('out', 'end'):
@@ -348,12 +437,79 @@ def _follow_eval(film, t, lid, lag=0.10, bounce=0.25, prop='position', offset=No
     return val
 
 
+def _impulse_eval(tau, amp=1.0, freq=2.0, decay=6.5):
+    """Physical impact recoil / camera kick `tau` seconds after contact: 0 before contact, exact peak `amp` (1D scalar
+    or 2D/3D vector) right after contact, ringing down at `freq` Hz (or single smooth kick when `freq <= 0`)."""
+    is_vec = isinstance(amp, (list, tuple))
+    if tau <= 0.0:
+        return tuple(0.0 for _ in amp) if is_vec else 0.0
+    d = max(1e-4, float(decay))
+    f = float(freq)
+    if f > 1e-4:
+        w = 2.0 * math.pi * f
+        s_pk = math.atan2(w, d) / w
+        pk = max(1e-6, math.sin(w * s_pk) * math.exp(-d * s_pk))
+        k = (math.sin(w * tau) * math.exp(-d * tau)) / pk
+    else:
+        k = math.e * d * tau * math.exp(-d * tau)
+    return tuple(float(c) * k for c in amp) if is_vec else float(amp) * k
+
+
+def _linear_le_zero_interval(p0, dp):
+    """Sub-interval [u0, u1] <= [0, 1] where `p0 + dp * u <= 0`, or None."""
+    if abs(dp) <= 1e-12:
+        return (0.0, 1.0) if p0 <= 0.0 else None
+    root = -p0 / dp
+    if dp > 0.0:
+        return (0.0, min(1.0, root)) if root >= 0.0 else None
+    return (max(0.0, root), 1.0) if root <= 1.0 else None
+
+
+def _swept_box_interval(ba0, bb0, ba1, bb1, dist):
+    """Exact sub-interval [u_enter, u_exit] <= [0, 1] where linearly swept AABBs `ba(u)` and `bb(u)` come within `dist` px."""
+    u0, u1 = 0.0, 1.0
+    # Overlap on X: ba_x0(u) - bb_x1(u) <= dist  AND  bb_x0(u) - ba_x1(u) <= dist; same on Y
+    checks = (
+        (ba0[0] - bb0[2] - dist, (ba1[0] - ba0[0]) - (bb1[2] - bb0[2])),
+        (bb0[0] - ba0[2] - dist, (bb1[0] - bb0[0]) - (ba1[2] - ba0[2])),
+        (ba0[1] - bb0[3] - dist, (ba1[1] - ba0[1]) - (bb1[3] - bb0[3])),
+        (bb0[1] - ba0[3] - dist, (bb1[1] - bb0[1]) - (ba1[3] - ba0[3])),
+    )
+    for p0, dp in checks:
+        iv_ = _linear_le_zero_interval(p0, dp)
+        if iv_ is None:
+            return None
+        u0, u1 = max(u0, iv_[0]), min(u1, iv_[1])
+        if u0 > u1:
+            return None
+    return (u0, u1)
+
+
+def _swept_disc_interval(pa0, pb0, pa1, pb1, rad):
+    """Exact sub-interval [u_enter, u_exit] <= [0, 1] where ||(pa(u) - pb(u))|| <= rad."""
+    rx0, ry0 = pa0[0] - pb0[0], pa0[1] - pb0[1]
+    dvx, dvy = (pa1[0] - pa0[0]) - (pb1[0] - pb0[0]), (pa1[1] - pa0[1]) - (pb1[1] - pb0[1])
+    a = dvx * dvx + dvy * dvy
+    c = rx0 * rx0 + ry0 * ry0 - rad * rad
+    if a <= 1e-12:
+        return (0.0, 1.0) if c <= 0.0 else None
+    b = 2.0 * (rx0 * dvx + ry0 * dvy)
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return None
+    sq = math.sqrt(max(0.0, disc))
+    r0, r1 = (-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)
+    u0, u1 = max(0.0, min(r0, r1)), min(1.0, max(r0, r1))
+    return (u0, u1) if u0 <= u1 else None
+
+
 class Prop:
     """constant, keyframes [(t, value, ease_of_segment_starting_here)], or a formula «=…» evaluated every frame with
     t (film seconds), lt (seconds since the layer began) and math (sin, cos, pi, …) plus wiggle(freq, amp, seed)"""
 
-    def __init__(self, value=None, keys=None, expr=None, t_in=0.0):
+    def __init__(self, value=None, keys=None, expr=None, t_in=0.0, bounce_times=()):
         self.value, self.keys, self.expr, self.t_in = value, keys, expr, t_in
+        self.bounce_times = tuple(bounce_times)
         self.film = None                                       # set when the layer is done: formulas may ask other layers
 
     @property
@@ -362,7 +518,9 @@ class Prop:
 
     def at(self, t):
         if self.expr is not None:
-            env = {'__builtins__': {}, **EXPR_ENV, 't': t, 'lt': t - self.t_in}   # globals: a lambda sees them too
+            env = {'__builtins__': {}, **EXPR_ENV, 't': t, 'lt': t - self.t_in,
+                   'impulse': lambda when, amp=1.0, freq=2.0, decay=6.5, offset=0.0, _t=t:
+                   _impulse_eval(_t - (float(when) + float(offset)), amp, freq, decay)}   # globals: a lambda sees them too
             if self.film is not None:                          # links: layer("id").position, var("name") — at this t
                 film = self.film
                 env['layer'] = lambda lid, _t=t: film.layer_ref(str(lid), _t)
@@ -374,6 +532,17 @@ class Prop:
                 env['beat'] = lambda src=None, _t=t: _sound().beat_pos(film, _t, src)                     # where in the music's beats
                 env['follow'] = lambda lid, lag=0.10, bounce=0.25, prop='position', offset=None, _t=t: \
                     _follow_eval(film, _t, lid, lag, bounce, prop, offset)
+                def _imp(when, amp=1.0, freq=2.0, decay=6.5, offset=0.0, _t=t, _f=film):
+                    if isinstance(when, str):
+                        ev = _f._find_event(when)
+                        if ev is not None and ev.get('pending'):
+                            return tuple(0.0 for _ in amp) if isinstance(amp, (list, tuple)) else 0.0
+                        tw = _f.event_time(when)
+                    else:
+                        tw = float(when)
+                    return _impulse_eval(_t - (tw + float(offset)), amp, freq, decay)
+                env['event'] = lambda name: film.event_time(str(name))
+                env['impulse'] = _imp
                 _depth.n = getattr(_depth, 'n', 0) + 1
                 try:
                     if _depth.n > 48:
@@ -394,9 +563,14 @@ class Prop:
             return k[0][1]
         if t >= k[-1][0]:
             return k[-1][1]
-        for (t0, v0, e), (t1, v1, _) in zip(k, k[1:]):
+        for seg0, seg1 in zip(k, k[1:]):
+            t0, v0, e = seg0[0], seg0[1], seg0[2]
+            t1, v1 = seg1[0], seg1[1]
             if t0 <= t < t1:
                 u = ease((t - t0) / (t1 - t0), e)
+                arc_cfg = seg0[3] if len(seg0) > 3 else None
+                if arc_cfg is not None:
+                    return _eval_ballistic_seg(u, v0, v1, *arc_cfg)
                 if isinstance(v0, tuple):
                     return tuple(a + (b - a) * u for a, b in zip(v0, v1))
                 return v0 + (v1 - v0) * u
@@ -501,12 +675,43 @@ class Film:
             raise DocError([Issue('error', f'motion_blur: {mb!r} — нужно true (обычный затвор 180°) или {{shutter: градусы, max: копий, step: px}}', 'film')])
         self.motion_blur = None if not mb else dict(shutter=float(mb.get('shutter', 180)), max=int(mb.get('max', 32)),
                                                     step=float(mb.get('step', 2.5)))   # px between copies at most
-        self.audio = [self.parse_audio(a, i) for i, a in enumerate(f.get('audio', []))]
+        cs_raw = str(f.get('color_space', parent.color_space if parent is not None else 'srgb')).strip().lower()
+        if cs_raw not in ('srgb', 'linear', 'linear_filmic'):
+            self.issue('error', f'film.color_space «{cs_raw}»: нужно srgb, linear или linear_filmic', 'film.color_space')
+            cs_raw = 'srgb'
+        self.color_space = cs_raw
+        self.linear_light = cs_raw in ('linear', 'linear_filmic')
+        fm_raw = f.get('filmic')
+        if fm_raw is None and cs_raw == 'linear_filmic':
+            fm_raw = True
+        if fm_raw is True:
+            self.filmic = {'exposure': 1.0, 'contrast': 1.05, 'rolloff': 0.85, 'saturation': 1.02}
+        elif isinstance(fm_raw, dict):
+            for k_ in fm_raw:
+                if k_ not in ('exposure', 'contrast', 'rolloff', 'saturation'):
+                    self.issue('error', f'film.filmic.{k_}: есть exposure, contrast, rolloff, saturation', 'film.filmic')
+            self.filmic = {
+                'exposure': float(fm_raw.get('exposure', 1.0)),
+                'contrast': float(fm_raw.get('contrast', 1.05)),
+                'rolloff': float(fm_raw.get('rolloff', 0.85)),
+                'saturation': float(fm_raw.get('saturation', 1.02)),
+            }
+        else:
+            self.filmic = None
+        self.room = self._parse_room(f.get('room'), 'film.room')
+        self.events = {}
+        self._touched_pending_events = set()
+        self._has_collide_events = False
+        self._ik_targets = []
+        self._parse_events_initial(f.get('events') or {})
         self._parent_film, self._links, self._by_id = parent, [], {}
+        self.audio = [self.parse_audio(a, i) for i, a in enumerate(f.get('audio', []))]
+        self.foley = self._parse_foley(f.get('foley'))
         # film.vars — the film's own controls (After Effects' sliders): numbers, lists, keys or formulas any formula
         # reads with var("name"); one place to turn what many layers follow
         self.vars = {str(k): self.param(v, f'vars.{k}') for k, v in (f.get('vars') or {}).items()}
         self.poses = self.parse_poses(f.get('poses') or {})
+        self.lights = self._parse_lights(f.get('lights') or {})
         for v in self.vars.values():
             if isinstance(v, Prop):
                 v.film = self
@@ -565,17 +770,43 @@ class Film:
             elif src == lid:
                 self.issue('error', 'matte: слой не может быть маской самому себе', lid)
         self._by_id = {L['id']: L for L in self.layers}
+        self._wire_parents(ids)
         if self._words_of:
             audio_ids = {a['id'] for a in self.audio if a.get('id')}
             if self._words_of not in self._by_id and self._words_of not in audio_ids:
                 self.issue('error', f'film.words_of: нет видео-слоя или аудио-дорожки с id «{self._words_of}»', 'film.words_of')
+        self._apply_group_layouts()
+        self.camera = next((L for L in self.layers if L['type'] == 'camera'), None)
+        if self._has_collide_events:
+            self._finalize_collide_events(f, listed, masks, ids)
         self.check_links()
         for lid, src in self._maps:                            # an effect's second picture: a layer of this composition
             if src not in ids:
                 self.issue('error', f'effects map: нет слоя «{src}» в этой композиции', lid, src, ids)
             elif src == lid:
                 self.issue('error', 'effects map: слой не может быть картой самому себе', lid)
+        if self.camera is not None:
+            if self.camera.get('target_layer'):
+                tl = self.camera['target_layer']
+                if tl not in self._by_id:
+                    self.issue('error', f'camera.target: нет слоя «{tl}» в этой композиции', self.camera['id'], tl, ids)
+                elif tl == self.camera['id']:
+                    self.issue('error', 'camera.target: камера не может целиться сама в себя', self.camera['id'])
+            for _, fc_val in (self.camera.get('focus_cues') or ()):
+                if isinstance(fc_val, str) and fc_val not in self._by_id:
+                    self.issue('error', f'camera.focus_target: нет слоя «{fc_val}» в этой композиции', self.camera['id'], fc_val, ids)
+        errors = [x for x in self.issues if x.level == 'error']
+        if errors and parent is None:
+            raise DocError(errors)
+
+    @property
+    def frames(self):
+        return int(round(self.duration * self.fps))
+
+    def _wire_parents(self, ids):
         by_id = {L['id']: L for L in self.layers}
+        for L in self.layers:
+            L.pop('parent_layer', None)
         for lid, pid in self._parents:                         # parent chains: the parent must exist, no loops
             if pid not in by_id:
                 self.issue('error', f'parent: нет слоя «{pid}» в этой композиции', lid, pid, ids)
@@ -590,21 +821,413 @@ class Film:
                     break
                 seen.add(q['id'])
                 q = q.get('parent_layer')
-        self._apply_group_layouts()
-        self.camera = next((L for L in self.layers if L['type'] == 'camera'), None)
-        if self.camera is not None and self.camera.get('target_layer'):
-            tl = self.camera['target_layer']
-            if tl not in self._by_id:
-                self.issue('error', f'camera.target: нет слоя «{tl}» в этой композиции', self.camera['id'], tl, ids)
-            elif tl == self.camera['id']:
-                self.issue('error', 'camera.target: камера не может целиться сама в себя', self.camera['id'])
-        errors = [x for x in self.issues if x.level == 'error']
-        if errors and parent is None:
-            raise DocError(errors)
 
-    @property
-    def frames(self):
-        return int(round(self.duration * self.fps))
+    # ---------- events ----------
+    EVENT_KEYS = {'at', 'collide', 'between', 'occurrence', 'distance', 'mode', 'offset', 'layers', 'window'}
+
+    def _parse_event_window(self, w_raw, where):
+        if w_raw is None:
+            return None
+        if isinstance(w_raw, (int, float)) and not isinstance(w_raw, bool):
+            return max(0, int(round(float(w_raw))))
+        s = str(w_raw).strip().lower()
+        try:
+            if s.endswith('f'):
+                return max(0, int(round(float(s[:-1]))))
+            if s.endswith('s'):
+                return max(0, int(round(float(s[:-1]) * self.fps)))
+            return max(0, int(round(float(s))))
+        except ValueError:
+            self.issue('error', f'window «{w_raw}»: нужно число кадров (или секунды с «s», например 0.08s)', where)
+            return None
+
+    def _parse_events_initial(self, raw_ev):
+        """Parse `film.events`: manual timestamps resolve right away (supporting relative `event:other+0.2`);
+        trajectory-collision events (`collide: [a, b]`) register as pending until layer geometries are built."""
+        if not raw_ev:
+            return
+        if not isinstance(raw_ev, dict):
+            self.issue('error', 'film.events: нужен словарь {имя: секунда | {at: …} | {collide: [слой1, слой2]}}', 'film.events')
+            return
+        manual_raw = {}
+        for raw_name, spec in raw_ev.items():
+            name = str(raw_name).strip()
+            where = f'film.events.{name}'
+            if not re.fullmatch(r'[A-Za-zА-Яа-яЁё_][\w.\-]*', name):
+                self.issue('error', f'имя события «{name}» — буквы, цифры, подчёркивание, точка или дефис', where)
+                continue
+            if not isinstance(spec, dict):
+                manual_raw[name] = (spec, 0.0, set(), False, self._parse_event_window(None, where), where)
+                continue
+            for k in spec:
+                if k not in self.EVENT_KEYS:
+                    self.issue('error', f'неизвестное поле «{k}» у события', where, k, self.EVENT_KEYS)
+            if ('at' in spec) == ('collide' in spec):
+                self.issue('error', 'событию нужно одно из двух: at (время) или collide: [слой1, слой2] (пересечение траекторий)', where)
+                continue
+            off = float(spec.get('offset', 0.0))
+            explicit = 'layers' in spec and spec['layers'] is not None
+            lset = set()
+            if explicit:
+                if not isinstance(spec['layers'], (list, tuple)):
+                    self.issue('error', 'layers у события: список id слоёв-участников удара', where)
+                else:
+                    lset = {str(x) for x in spec['layers']}
+            win_f = self._parse_event_window(spec.get('window'), where)
+            if 'at' in spec:
+                manual_raw[name] = (spec['at'], off, lset, explicit, win_f, where)
+            else:
+                col = spec['collide']
+                if not (isinstance(col, (list, tuple)) and len(col) == 2):
+                    self.issue('error', 'collide: нужен список из двух id слоёв [слой1, слой2]', where)
+                    continue
+                la, lb = str(col[0]).strip(), str(col[1]).strip()
+                if la == lb:
+                    self.issue('error', 'collide: нужны два разных слоя', where)
+                    continue
+                mode = str(spec.get('mode', 'box'))
+                if mode not in ('box', 'center'):
+                    self.issue('error', f'collide mode «{mode}»: нужно box или center', where)
+                    mode = 'box'
+                occ = int(spec.get('occurrence', 1))
+                if occ < 1:
+                    self.issue('error', 'occurrence должен быть ≥ 1', where)
+                    occ = 1
+                dist = float(spec.get('distance', 0.0))
+                btw = spec.get('between')
+                if btw is not None and not (isinstance(btw, (list, tuple)) and len(btw) == 2):
+                    self.issue('error', 'between: нужен интервал поиска [от, до] в секундах', where)
+                    btw = None
+                self._has_collide_events = True
+                self.events[name] = {
+                    't': 0.0, 'pending': True, 'offset': off,
+                    'layers': set(lset), 'explicit_layers': explicit,
+                    'collide_pair': {la, lb}, 'auto_layers': set(), 'poses': set(),
+                    'window_frames': win_f, 'where': where,
+                    'collide': (la, lb, btw, occ, dist, mode),
+                }
+        # Resolve manual events in dependency order so `hit2: "event:hit1 + 0.3"` works cleanly
+        rem = dict(manual_raw)
+        while rem:
+            progressed = False
+            for name, (at_expr, off, lset, explicit, win_f, where) in list(rem.items()):
+                s = str(at_expr).strip() if isinstance(at_expr, str) else ''
+                me = self.EVENT_TIME.match(s) if s else None
+                if me and me['name'] in rem:
+                    continue
+                t_val = self.time(at_expr, where) + off
+                self.events[name] = {
+                    't': float(t_val), 'pending': False, 'offset': off,
+                    'layers': set(lset), 'explicit_layers': explicit,
+                    'collide_pair': set(), 'auto_layers': set(), 'poses': set(),
+                    'window_frames': win_f, 'where': where, 'collide': None,
+                }
+                del rem[name]
+                progressed = True
+            if not progressed:
+                cyc = ', '.join(rem)
+                for name, (_, _, lset, explicit, win_f, where) in rem.items():
+                    self.issue('error', f'события ссылаются друг на друга по кругу ({cyc})', where)
+                    self.events[name] = {
+                        't': 0.0, 'pending': False, 'offset': 0.0,
+                        'layers': set(lset), 'explicit_layers': explicit,
+                        'collide_pair': set(), 'auto_layers': set(), 'poses': set(),
+                        'window_frames': win_f, 'where': where, 'collide': None,
+                    }
+                break
+
+    def _find_trajectory_contact(self, La, Lb, t0, t1, occurrence=1, distance=0.0, mode='box'):
+        """Continuous sub-frame segment collision check across [t0, t1] so fast objects crossing between two frames
+        are never missed → exact contact timestamp `t_hit` or None."""
+        from .render import bbox, _pre_cam_world_xy, content_size, place
+        if t1 <= t0:
+            return None
+        step = 1.0 / max(self.fps, 30.0)
+        n_steps = max(1, int(math.ceil((t1 - t0) / step)))
+        dt = (t1 - t0) / n_steps
+
+        def box_at(L, tau):
+            return bbox(self, L, tau)
+
+        def center_rad(L, tau):
+            p = place(self, L, tau)
+            if p is None:
+                return None, 0.0
+            w, h = content_size(self, L, tau)
+            return (float(p[0]), float(p[1])), 0.25 * (w + h) * abs(float(p[2]))
+
+        def touching_at(tau, eff_r):
+            if mode == 'box':
+                ba, bb = box_at(La, tau), box_at(Lb, tau)
+                if ba is None or bb is None:
+                    return False
+                return (ba[0] - bb[2] <= distance and bb[0] - ba[2] <= distance
+                        and ba[1] - bb[3] <= distance and bb[1] - ba[3] <= distance)
+            ca, _ = center_rad(La, tau)
+            cb, _ = center_rad(Lb, tau)
+            if ca is None or cb is None:
+                return False
+            return math.hypot(ca[0] - cb[0], ca[1] - cb[1]) <= eff_r
+
+        hits = 0
+        was_touching = False
+        for k in range(n_steps):
+            ta = t0 + k * dt
+            tb = min(t1, ta + dt)
+            if tb <= ta + 1e-9:
+                continue
+            iv_u, eff_r = None, distance
+            if mode == 'box':
+                ba0, bb0 = box_at(La, ta), box_at(Lb, ta)
+                ba1, bb1 = box_at(La, tb), box_at(Lb, tb)
+                if ba0 is None or bb0 is None or ba1 is None or bb1 is None:
+                    was_touching = False
+                    continue
+                iv_u = _swept_box_interval(ba0, bb0, ba1, bb1, distance)
+            else:
+                ca0, ra0 = center_rad(La, ta)
+                cb0, rb0 = center_rad(Lb, ta)
+                ca1, _ = center_rad(La, tb)
+                cb1, _ = center_rad(Lb, tb)
+                if ca0 is None or cb0 is None or ca1 is None or cb1 is None:
+                    was_touching = False
+                    continue
+                eff_r = distance if distance > 0 else (ra0 + rb0)
+                iv_u = _swept_disc_interval(ca0, cb0, ca1, cb1, eff_r)
+            if iv_u is None:
+                was_touching = False
+                continue
+            u_en, u_ex = iv_u
+            if not was_touching or u_en > 1e-5:
+                hits += 1
+                if hits == occurrence:
+                    if u_en <= 1e-7 and touching_at(ta, eff_r):
+                        return float(ta)
+                    # Bisect between `ta` (outside) and `t_mid` (inside the swept contact chord) for curved trajectories
+                    t_lo = ta
+                    t_hi = ta + 0.5 * (u_en + u_ex) * (tb - ta)
+                    if touching_at(t_hi, eff_r):
+                        for _ in range(12):
+                            tm = 0.5 * (t_lo + t_hi)
+                            if touching_at(tm, eff_r):
+                                t_hi = tm
+                            else:
+                                t_lo = tm
+                        return float(t_hi)
+                    return float(ta + u_en * (tb - ta))
+            was_touching = (u_ex >= 1.0 - 1e-5)
+        return None
+
+    def _finalize_collide_events(self, f_raw, listed, masks, ids):
+        """Solve all `collide: [a, b]` events on the built trajectories, then refresh only the properties/layers/audio/poses
+        that referenced those pending events."""
+        for name, ev in self.events.items():
+            if not ev.get('pending'):
+                continue
+            la, lb, btw, occ, dist, mode = ev['collide']
+            where = ev['where']
+            if la not in self._by_id:
+                self.issue('error', f'collide: нет слоя «{la}» в этой композиции', where, la, ids)
+                ev['pending'] = False
+                continue
+            if lb not in self._by_id:
+                self.issue('error', f'collide: нет слоя «{lb}» в этой композиции', where, lb, ids)
+                ev['pending'] = False
+                continue
+            if la in self._touched_pending_events or lb in self._touched_pending_events:
+                # Allowed only if it was an inner puppet pin/pose rather than outer placement; warn if self-referential
+                pass
+            La, Lb = self._by_id[la], self._by_id[lb]
+            if btw is not None:
+                t0, t1 = self.time(btw[0], f'{where}.between'), self.time(btw[1], f'{where}.between')
+            else:
+                t0 = max(0.0, La['in'], Lb['in'])
+                t1 = min(self.duration, La['out'], Lb['out'])
+            t_hit = self._find_trajectory_contact(La, Lb, t0, t1, occ, dist, mode)
+            ev['pending'] = False
+            if t_hit is None:
+                self.issue('warn', f'событие «{name}»: траектории «{la}» и «{lb}» не пересекаются на [{t0:.2f}, {t1:.2f}] с', where)
+                ev['t'] = float(t0 + ev['offset'])
+            else:
+                ev['t'] = float(t_hit + ev['offset'])
+
+        from .render import _MEMO
+        _MEMO.clear()
+        self.__dict__.pop('_phys_cache', None)
+        touched = set(self._touched_pending_events)
+        self._touched_pending_events.clear()
+        if not touched:
+            return
+        if any(w == 'audio' for w in touched):
+            self.audio = [self.parse_audio(a, i) for i, a in enumerate(f_raw.get('audio', []))]
+        if any(w == 'vars' for w in touched):
+            self.vars = {str(k): self.param(v, f'vars.{k}') for k, v in (f_raw.get('vars') or {}).items()}
+            for v in self.vars.values():
+                if isinstance(v, Prop):
+                    v.film = self
+        if any(w == 'lights' for w in touched):
+            self.lights = self._parse_lights(f_raw.get('lights') or {})
+        if any(w == 'poses' for w in touched):
+            prev_poses = self.poses
+            self.poses = self.parse_poses(f_raw.get('poses') or {})
+            for pname, pbody in prev_poses.items():
+                if pname not in self.poses:
+                    self.poses[pname] = pbody
+                else:
+                    for dk, dv in pbody['defaults'].items():
+                        if dk not in self.poses[pname]['defaults']:
+                            self.poses[pname]['defaults'][dk] = dv
+                            self.poses[pname]['tracks'].setdefault(dk, [])
+        layer_ids = {w for w in touched if w in self._by_id}
+        if layer_ids:
+            raw_map = dict(listed)
+            self._links = [x for x in self._links if x[0].split('.')[0] not in layer_ids]
+            self._ik_targets = [x for x in self._ik_targets if x[1] not in layer_ids]
+            self._mattes = [x for x in self._mattes if x[0] not in layer_ids]
+            self._maps = [x for x in self._maps if x[0] not in layer_ids]
+            self._parents = [x for x in self._parents if x[0] not in layer_ids]
+            for idx_l, old_L in enumerate(self.layers):
+                lid = old_L['id']
+                if lid in layer_ids and lid in raw_map:
+                    new_L = self.parse_layer(lid, raw_map[lid])
+                    if lid in masks:
+                        new_L['mask_of'] = masks[lid]
+                    self.layers[idx_l] = new_L
+            self._by_id = {L['id']: L for L in self.layers}
+            self._wire_parents(ids)
+            self._apply_group_layouts()
+            self.camera = next((L for L in self.layers if L['type'] == 'camera'), None)
+
+    def _find_event(self, name):
+        f = self
+        while f is not None:
+            ev = getattr(f, 'events', {}).get(name)
+            if ev is not None:
+                return ev
+            f = f._parent_film
+        return None
+
+    def _known_events(self):
+        out, f = set(), self
+        while f is not None:
+            out |= set(getattr(f, 'events', {}))
+            f = f._parent_film
+        return out
+
+    def _note_event_ref(self, ev, where):
+        if not where:
+            return
+        head = where.split('.')[0]
+        if head == 'film':
+            parts = where.split('.')
+            if len(parts) >= 3 and parts[1] == 'poses':
+                ev['poses'].add(parts[2])
+            if ev.get('pending') and len(parts) >= 2 and parts[1] in ('audio', 'poses'):
+                self._touched_pending_events.add(parts[1])
+        elif head == 'vars':
+            if ev.get('pending'):
+                self._touched_pending_events.add('vars')
+        elif head == 'lights':
+            if ev.get('pending'):
+                self._touched_pending_events.add('lights')
+        else:
+            ev['auto_layers'].add(head)
+            if ev.get('pending'):
+                self._touched_pending_events.add(head)
+
+    LIGHT_KEYS = {'at', 'layer', 'anchor', 'offset', 'z', 'pos3d', 'color', 'intensity', 'radius'}
+
+    def _parse_lights(self, raw_lights):
+        """Parse shared `film.lights` usable simultaneously by 2.5D `relight` and 3D `scene3d` (`use_film_lights`)."""
+        out = {}
+        if not raw_lights:
+            return out
+        if not isinstance(raw_lights, dict):
+            self.issue('error', 'film.lights: нужен словарь {имя: {at: [x, y] | layer, z: 140, color: "#22ff99", intensity: 1.2, radius: 360}}', 'film.lights')
+            return out
+        for raw_name, spec in raw_lights.items():
+            name = str(raw_name).strip()
+            where = f'lights.{name}'
+            if not isinstance(spec, dict):
+                self.issue('error', 'источник в film.lights должен быть словарём', where)
+                continue
+            for k in spec:
+                if k not in self.LIGHT_KEYS:
+                    self.issue('error', f'неизвестное поле «{k}» в film.lights; есть {", ".join(sorted(self.LIGHT_KEYS))}', where, k, self.LIGHT_KEYS)
+            lay = str(spec['layer']).strip() if 'layer' in spec and spec['layer'] is not None else None
+            at_raw = spec.get('at')
+            p_at = None
+            if isinstance(at_raw, str) and not at_raw.startswith('=') and lay is None:
+                lay = at_raw.strip()
+            elif at_raw is not None:
+                p_at = self.prop(at_raw, f'{where}.at', 2)
+            p_an = self.prop(spec['anchor'], f'{where}.anchor', 2) if 'anchor' in spec else None
+            p_of = self.prop(spec.get('offset', [0.0, 0.0]), f'{where}.offset', 2)
+            p_z = self.prop(spec.get('z', 140.0), f'{where}.z')
+            p_3d = self.prop(spec['pos3d'], f'{where}.pos3d', 3) if 'pos3d' in spec else None
+            p_int = self.prop(spec.get('intensity', 1.2), f'{where}.intensity')
+            p_rad = self.prop(spec.get('radius', 360.0), f'{where}.radius')
+            col_rgb = color(spec.get('color', '#ffffff'))
+            for pr in (p_at, p_an, p_of, p_z, p_3d, p_int, p_rad):
+                if isinstance(pr, Prop):
+                    pr.film, pr.t_in = self, 0.0
+            out[name] = {
+                'name': name, 'layer': lay, 'at': p_at, 'anchor': p_an, 'offset': p_of,
+                'z': p_z, 'pos3d': p_3d, 'color': col_rgb, 'intensity': p_int, 'radius': p_rad,
+                'where': where,
+            }
+        return out
+
+    def _find_light(self, name):
+        f = self
+        while f is not None:
+            lt = getattr(f, 'lights', {}).get(name)
+            if lt is not None:
+                return f, lt
+            f = f._parent_film
+        return None, None
+
+    def eval_light(self, name, t):
+        from .render import layer_point_world
+        owner, lt = self._find_light(name)
+        if lt is None:
+            return None
+        ox, oy = lt['offset'].at(t)
+        if lt['layer'] is not None and lt['layer'] in owner._by_id:
+            B = owner._by_id[lt['layer']]
+            at_v = lt['at'].at(t) if lt['at'] is not None else None
+            an_v = lt['anchor'].at(t) if lt['anchor'] is not None else None
+            wx, wy = layer_point_world(owner, B, t, at=at_v, anchor_uv=an_v, offset=(ox, oy))
+        elif lt['at'] is not None:
+            pt = lt['at'].at(t)
+            wx, wy = float(pt[0]) + ox, float(pt[1]) + oy
+        else:
+            wx, wy = owner.W * 0.5 + ox, owner.H * 0.5 + oy
+        return {
+            'name': name,
+            'xy': (float(wx), float(wy)),
+            'z': float(lt['z'].at(t)),
+            'pos3d': tuple(float(c) for c in lt['pos3d'].at(t)) if lt['pos3d'] is not None else None,
+            'color': lt['color'],
+            'intensity': max(0.0, float(lt['intensity'].at(t))),
+            'radius': max(1.0, float(lt['radius'].at(t))),
+            'film_size': (owner.W, owner.H),
+        }
+
+    def all_light_names(self):
+        out, f = [], self
+        while f is not None:
+            for k in getattr(f, 'lights', {}):
+                if k not in out:
+                    out.append(k)
+            f = f._parent_film
+        return out
+
+    def event_time(self, name):
+        ev = self._find_event(name)
+        if ev is not None:
+            return float(ev['t'])
+        raise ValueError(f'формула читает event("{name}"), а в film.events такого события нет')
 
     def audio_filter(self, chain, where):
         """a sound's filter chain, checked: named ffmpeg filters with plain values only (kadr/safe.py)"""
@@ -690,6 +1313,80 @@ class Film:
             self.issue('error', 'duck_music: true, false или ослабление в дБ (например -18)', where)
             return 0.0
 
+    ROOM_PRESETS = {
+        'tight_studio': {'preset': 'tight_studio', 'mix': 0.10, 'decay': 0.24},
+        'small_booth': {'preset': 'small_booth', 'mix': 0.08, 'decay': 0.16},
+        'cinema_hall': {'preset': 'cinema_hall', 'mix': 0.16, 'decay': 0.58},
+    }
+
+    def _parse_room(self, raw_rm, where):
+        if raw_rm is None or raw_rm is False or raw_rm == 'none':
+            return None
+        if raw_rm is True:
+            return dict(self.ROOM_PRESETS['tight_studio'])
+        if isinstance(raw_rm, str):
+            p = raw_rm.strip()
+            if p not in self.ROOM_PRESETS:
+                self.issue('error', f'room «{p}»: нужно tight_studio, small_booth или cinema_hall', where, p, set(self.ROOM_PRESETS))
+                return None
+            return dict(self.ROOM_PRESETS[p])
+        if isinstance(raw_rm, dict):
+            for k in raw_rm:
+                if k not in ('preset', 'mix', 'decay'):
+                    self.issue('error', f'неизвестное поле «{k}» в room; есть preset, mix, decay', where, k, {'preset', 'mix', 'decay'})
+            p = str(raw_rm.get('preset', 'tight_studio')).strip()
+            if p not in self.ROOM_PRESETS:
+                self.issue('error', f'room.preset «{p}»: нужно tight_studio, small_booth или cinema_hall', where, p, set(self.ROOM_PRESETS))
+                p = 'tight_studio'
+            base = self.ROOM_PRESETS[p]
+            return {
+                'preset': p,
+                'mix': max(0.0, min(1.0, float(raw_rm.get('mix', base['mix'])))),
+                'decay': max(0.05, min(3.0, float(raw_rm.get('decay', base['decay'])))),
+            }
+        self.issue('error', 'room: true, false, tight_studio | small_booth | cinema_hall или {preset, mix, decay}', where)
+        return None
+
+    def _parse_foley(self, raw_fl):
+        if not raw_fl:
+            return []
+        items = [raw_fl] if isinstance(raw_fl, dict) else list(raw_fl) if isinstance(raw_fl, (list, tuple)) else None
+        if items is None:
+            self.issue('error', 'film.foley: нужен список [{layer: id, kind: whoosh | cloth, volume: -16, min_speed: 350}]', 'film.foley')
+            return []
+        allowed = {'layer', 'kind', 'volume', 'min_speed', 'max_speed', 'pitch', 'pan', 'seed'}
+        out = []
+        for idx, it in enumerate(items):
+            where = f'film.foley[{idx}]'
+            if isinstance(it, str):
+                it = {'layer': it.strip()}
+            if not isinstance(it, dict):
+                self.issue('error', 'элемент film.foley должен быть словарём {layer, kind, volume, min_speed}', where)
+                continue
+            for k in it:
+                if k not in allowed:
+                    self.issue('error', f'неизвестное поле «{k}» в foley', where, k, allowed)
+            lid = str(it.get('layer', '')).strip()
+            if not lid:
+                self.issue('error', 'в foley нужно указать layer: id слоя', where)
+                continue
+            kind = str(it.get('kind', 'whoosh')).strip()
+            if kind not in ('whoosh', 'cloth'):
+                self.issue('error', f'foley.kind «{kind}»: нужно whoosh или cloth', where)
+                kind = 'whoosh'
+            out.append({
+                'layer': lid,
+                'kind': kind,
+                'volume': float(it.get('volume', -16.0)),
+                'min_speed': max(0.0, float(it.get('min_speed', 350.0))),
+                'max_speed': max(50.0, float(it.get('max_speed', 2600.0))),
+                'pitch': max(0.25, min(4.0, float(it.get('pitch', 1.0)))),
+                'pan': bool(it.get('pan', True)),
+                'seed': int(it.get('seed', 0)),
+                'where': where,
+            })
+        return out
+
     def parse_audio(self, a, i):
         where = f'film.audio[{i}]'
         for k in a:
@@ -725,6 +1422,14 @@ class Film:
         if spd_a <= 0:
             self.issue('error', 'speed должен быть > 0', where)
             spd_a = 1.0
+        pan_prop = self.prop(a['pan'], f'{where}.pan') if 'pan' in a and a['pan'] is not None else None
+        if isinstance(pan_prop, Prop):
+            pan_prop.film, pan_prop.t_in = self, at_val
+        pan_to = str(a['pan_to']).strip() if a.get('pan_to') is not None else None
+        if 'room' in a:
+            rm_cfg = self._parse_room(a['room'], f'{where}.room')
+        else:
+            rm_cfg = dict(self.room) if (getattr(self, 'room', None) is not None and role in ('voice', 'fx')) else None
         return dict(id=str(a['id']) if a.get('id') is not None else None,   # a name for formulas and sound layers: amp("id")
                     mute=bool(a.get('mute', False)),            # heard by formulas and sound layers, not put into the film's sound
                     src=src, role=role, at=at_val, start=start,
@@ -734,6 +1439,7 @@ class Film:
                     duck=float(a.get('duck', -6 if role == 'music' else 0)),
                     duck_eq=duck_eq, duck_music=self._parse_duck_music(a.get('duck_music'), where),
                     fade_in=float(a.get('fade_in', 0)), fade_out=float(a.get('fade_out', 0)), where=where,
+                    pan=pan_prop, pan_to=pan_to, room=rm_cfg,
                     audio_filter=self.audio_filter(a.get('audio_filter'), where))       # any ffmpeg audio filter chain: eq, compressor, echo, pitch…
 
     def _parse_segments(self, raw_segs, where):
@@ -843,6 +1549,7 @@ class Film:
 
     # ---------- time ----------
     TIME = re.compile(r'^word:(?P<w>[^#.+\-]+)(?:#(?P<n>\d+))?(?P<end>\.end)?(?P<off>[+\-]\d+(?:\.\d+)?)?$')
+    EVENT_TIME = re.compile(r'^event:(?P<name>[^\s+\-]+)\s*(?:(?P<sign>[+\-])\s*(?P<val>\d+(?:\.\d+)?)(?P<unit>[fs])?)?$')
 
     def time(self, expr, where=''):
         if isinstance(expr, (int, float)):
@@ -852,6 +1559,21 @@ class Film:
             return float(s.rstrip('s'))
         except ValueError:
             pass
+        me = self.EVENT_TIME.match(s)
+        if me:
+            ename = me['name']
+            ev = self._find_event(ename)
+            if ev is None:
+                self.issue('error', f'«{s}»: в film.events нет события «{ename}»', where, ename, self._known_events())
+                return 0.0
+            self._note_event_ref(ev, where)
+            off = 0.0
+            if me['val'] is not None:
+                mag = float(me['val'])
+                if me['unit'] == 'f':
+                    mag /= self.fps
+                off = mag if me['sign'] == '+' else -mag
+            return float(ev['t']) + off
         mb = re.match(r'^beat:(?:(?P<src>[A-Za-z_][\w.-]*):)?(?P<n>\d+(?:\.\d+)?)(?P<off>[+-]\d*\.?\d+)?$', s)
         if mb:                                                 # on the music's beat: beat:5, beat:8.5, beat:5+0.1, beat:intro:3
             try:
@@ -866,7 +1588,7 @@ class Film:
             return float(np_interp(n, rows)) + float(mb['off'] or 0)
         m = self.TIME.match(s)
         if not m:
-            self.issue('error', f'не понимаю время «{s}»: нужно число секунд или word:слово[#n][.end][±сек]', where)
+            self.issue('error', f'не понимаю время «{s}»: нужно число секунд, event:имя[±сек|±N f] или word:слово[#n][.end][±сек]', where)
             return 0.0
         if not self.words:
             self.issue('error', f'«{s}»: у фильма нет film.words — словам не к чему привязаться', where)
@@ -910,8 +1632,14 @@ class Film:
             try:
                 p = Prop(expr=_safe.compile_formula(src, where))     # a formula only counts: kadr/safe.py
                 heard = re.search(r'(?<![\w.])(amp|band|track)\(', src) is not None
-                if 'layer(' in src or 'follow(' in src or 'var(' in src or 'pose(' in src or heard:  # checked when every layer is known (check_links)
+                has_ev = re.search(r'(?<![\w.])(event|impulse)\(', src) is not None
+                if 'layer(' in src or 'follow(' in src or 'var(' in src or 'pose(' in src or heard or has_ev:  # checked when every layer is known (check_links)
                     self._links.append((where, src))
+                if has_ev:
+                    for _, ename in re.findall(r'''(?<![\w.])(?:event|impulse)\(\s*(['"])(.+?)\1''', src):
+                        ev = self._find_event(ename)
+                        if ev is not None:
+                            self._note_event_ref(ev, where)
                 if heard:                                      # a layer that jumps with a sound or rides footage is meant to (kadr check: not a jerk)
                     self.__dict__.setdefault('sound_driven', set()).add(where.split('.')[0])
                 return p
@@ -922,24 +1650,52 @@ class Film:
                 return Prop(value=0.0)
         if not isinstance(v, dict):
             return Prop(value=val(v))
-        default = v.get('ease', 'inOut')
+        has_global_arc = 'arc' in v or 'bounces' in v
+        default = v.get('ease', 'linear' if has_global_arc else 'inOut')
         if isinstance(default, list):
             default = tuple(map(float, default))
         elif default not in EASES and not EASE_POW.match(str(default)):
             self.issue('error', f'неизвестный ease «{default}»', where, default, EASES)
+        g_arc = v.get('arc')
+        g_bounces = int(v.get('bounces', 0) or 0)
+        g_decay = float(v.get('bounce_decay', 0.45))
         keys = []
         for k, x in v.items():
-            if k == 'ease':
+            if k in ('ease', 'arc', 'bounces', 'bounce_decay'):
                 continue
-            e = default
+            e, s_arc, s_bnc, s_dec = default, g_arc, g_bounces, g_decay
             if isinstance(x, dict):
-                e, x = x.get('ease', default), x.get('v')
-            keys.append((self.time(k, where), val(x), e))
+                has_s_arc = 'arc' in x or 'bounces' in x
+                e = x.get('ease', 'linear' if (has_s_arc and 'ease' not in v) else default)
+                if isinstance(e, list):
+                    e = tuple(map(float, e))
+                elif e not in EASES and not EASE_POW.match(str(e)):
+                    self.issue('error', f'неизвестный ease «{e}»', where, e, EASES)
+                s_arc = x.get('arc', g_arc)
+                s_bnc = int(x.get('bounces', g_bounces) or 0)
+                s_dec = float(x.get('bounce_decay', g_decay))
+                x = x.get('v')
+            acfg = None
+            if s_arc is not None or s_bnc > 0:
+                if isinstance(s_arc, (list, tuple)):
+                    aval = tuple(float(c) for c in s_arc)
+                else:
+                    aval = float(0.0 if s_arc is None else s_arc)
+                acfg = (aval, s_bnc, s_dec)
+            keys.append((self.time(k, where), val(x), e, acfg) if acfg is not None else (self.time(k, where), val(x), e))
         keys.sort(key=lambda k: k[0])
+        btimes = []
         for a, b in zip(keys, keys[1:]):
             if abs(a[0] - b[0]) < 1e-9:
                 self.issue('error', f'два ключа на одном времени {a[0]:.2f} с', where)
-        return Prop(keys=keys) if keys else Prop(value=None)
+            if len(a) > 3 and a[3] is not None:
+                aval, sbnc, sdec = a[3]
+                has_arc = any(abs(c) > 1e-6 for c in aval) if isinstance(aval, tuple) else abs(aval) > 1e-6
+                if has_arc:
+                    btimes.extend((a[0], b[0]))
+                if sbnc > 0:
+                    btimes.extend(_bounce_impact_times(a[0], b[0], sbnc, sdec))
+        return Prop(keys=keys, bounce_times=btimes) if keys else Prop(value=None)
 
     def parse_layer(self, lid, L):
         from . import plugins
@@ -1002,17 +1758,62 @@ class Film:
             out[k] = w
         if t == 'camera':
             out['position'] = self.prop(L.get('position', [0, 0, 0]), f'{lid}.position', 3)
-            out['target'], out['target_layer'] = None, None
+            out['target'], out['target_layer'], out['target_pin'], out['target_offset'] = None, None, None, (0.0, 0.0)
             if 'target' in L and L['target'] is not None:
                 tg = L['target']
                 if isinstance(tg, str) and not tg.startswith('='):
                     out['target_layer'] = tg.strip()
+                elif isinstance(tg, dict) and 'layer' in tg:
+                    for k_ in tg:
+                        if k_ not in ('layer', 'pin', 'offset'):
+                            self.issue('error', f'camera.target: неизвестное поле «{k_}»; есть layer, pin, offset', f'{lid}.target')
+                    out['target_layer'] = str(tg['layer']).strip()
+                    out['target_pin'] = str(tg['pin']).strip() if tg.get('pin') else None
+                    if 'offset' in tg and isinstance(tg['offset'], (list, tuple)) and len(tg['offset']) == 2:
+                        out['target_offset'] = (float(tg['offset'][0]), float(tg['offset'][1]))
                 else:
                     out['target'] = self.prop(tg, f'{lid}.target')
+            dz = L.get('deadzone', 0.0)
+            if isinstance(dz, (list, tuple)) and len(dz) == 2:
+                out['deadzone'] = (max(0.0, float(dz[0])), max(0.0, float(dz[1])))
+            else:
+                vdz = max(0.0, float(dz or 0.0))
+                out['deadzone'] = (vdz, vdz)
+            out['max_speed'] = max(1.0, float(L['max_speed'])) if L.get('max_speed') is not None else None
+            out['max_accel'] = max(1.0, float(L['max_accel'])) if L.get('max_accel') is not None else None
             out['zoom'] = self.prop(L.get('zoom', 1000), f'{lid}.zoom')
             out['focus'] = self.prop(L['focus'], f'{lid}.focus') if 'focus' in L else None
+            ft_raw = L.get('focus_target')
+            out['focus_cues'] = None
+            if ft_raw is not None:
+                cues = []
+                if isinstance(ft_raw, (str, int, float)):
+                    cues.append((0.0, ft_raw if isinstance(ft_raw, (int, float)) else str(ft_raw).strip()))
+                elif isinstance(ft_raw, dict):
+                    for kt, vt in ft_raw.items():
+                        cues.append((self.time(kt, f'{lid}.focus_target'), vt if isinstance(vt, (int, float)) else str(vt).strip()))
+                    cues.sort(key=lambda x: x[0])
+                else:
+                    self.issue('error', 'camera.focus_target: имя слоя или словарь переключений {время: слой}', f'{lid}.focus_target')
+                out['focus_cues'] = tuple(cues) if cues else None
+            out['focus_lag'] = max(0.0, float(L.get('focus_lag', 0.25 if out['focus_cues'] and len(out['focus_cues']) > 1 else 0.0)))
+            out['breathing'] = float(L.get('breathing', 0.0))
             out['aperture'] = self.prop(L.get('aperture', 0), f'{lid}.aperture')
             out['max_blur'] = float(L.get('max_blur', 48))
+            bk = L.get('bokeh')
+            if bk is True:
+                out['bokeh'] = {'anamorphic': 1.33, 'highlights': 1.6, 'threshold': 0.68}
+            elif isinstance(bk, dict):
+                for k_ in bk:
+                    if k_ not in ('anamorphic', 'highlights', 'threshold'):
+                        self.issue('error', f'camera.bokeh.{k_}: есть anamorphic, highlights, threshold', f'{lid}.bokeh')
+                out['bokeh'] = {
+                    'anamorphic': max(0.5, float(bk.get('anamorphic', 1.33))),
+                    'highlights': max(0.0, float(bk.get('highlights', 1.6))),
+                    'threshold': min(0.99, max(0.0, float(bk.get('threshold', 0.68)))),
+                }
+            else:
+                out['bokeh'] = None
             return self.stamp_in(out)
         out['clip_effects'] = bool(L.get('clip_effects', True))
         out['z'] = self.prop(L['z'], f'{lid}.z') if 'z' in L else None
@@ -1089,8 +1890,110 @@ class Film:
                     self.issue('error', f'matte.mode «{one["mode"]}»', lid, one['mode'], MATTES)
                 self._mattes.append((lid, one['src']))
                 mattes.append(one)
+        pop_raw = L.get('popout')
+        out['popout'] = None
+        if pop_raw is not None:
+            pw = f'{lid}.popout'
+            if isinstance(pop_raw, str):
+                pop_d = {'frame': pop_raw.strip()}
+            elif isinstance(pop_raw, dict):
+                pop_d = pop_raw
+            else:
+                self.issue('error', 'popout: укажите id слоя-рамки или словарь {frame, side, split, feather}', pw)
+                pop_d = None
+            if pop_d is not None:
+                for k in pop_d:
+                    if k not in ('frame', 'side', 'split', 'feather'):
+                        self.issue('error', f'неизвестное поле «{k}» в popout; есть frame, side, split, feather', pw, k, {'frame', 'side', 'split', 'feather'})
+                pfrm = str(pop_d.get('frame', '')).strip()
+                pside = str(pop_d.get('side', 'top'))
+                if pside not in SIDES:
+                    self.issue('error', f'popout.side «{pside}»: нужно top, bottom, left или right', pw, pside, SIDES)
+                    pside = 'top'
+                psplit = self.prop(pop_d.get('split', 0.45), f'{pw}.split')
+                pfth = max(0.0, float(pop_d.get('feather', 4.0)))
+                p_entry = {'src': pfrm, 'mode': 'popout', 'side': pside, 'split': psplit, 'feather': pfth}
+                out['popout'] = p_entry
+                self._mattes.append((lid, pfrm))
+                mattes.append(p_entry)
         out['mattes'] = mattes
         out['matte'] = mattes[0] if mattes else None
+        ph_raw = L.get('physics')
+        out['physics'] = None
+        if ph_raw is not None and ph_raw is not False:
+            pw = f'{lid}.physics'
+            if ph_raw is True:
+                ph_d = {'body': 'dynamic'}
+            elif isinstance(ph_raw, str):
+                ph_d = {'body': ph_raw.strip()}
+            elif isinstance(ph_raw, dict):
+                ph_d = ph_raw
+            else:
+                self.issue('error', 'physics: true, dynamic | static или словарь {body, mass, velocity, angular_velocity, gravity, bounce, friction, drag, size}', pw)
+                ph_d = None
+            if ph_d is not None:
+                allowed_ph = {'body', 'mass', 'velocity', 'angular_velocity', 'gravity', 'bounce', 'friction', 'drag', 'size'}
+                for k_ in ph_d:
+                    if k_ not in allowed_ph:
+                        self.issue('error', f'неизвестное поле «{k_}» в physics', pw, k_, allowed_ph)
+                bkind = str(ph_d.get('body', 'dynamic')).strip()
+                if bkind not in ('dynamic', 'static'):
+                    self.issue('error', f'physics.body «{bkind}»: нужно dynamic или static', pw)
+                    bkind = 'dynamic'
+                vel = ph_d.get('velocity', [0.0, 0.0])
+                grav = ph_d.get('gravity', [0.0, 1400.0])
+                csize = ph_d.get('size')
+                out['physics'] = {
+                    'body': bkind,
+                    'mass': max(1e-4, float(ph_d.get('mass', 1.0))),
+                    'velocity': (float(vel[0]), float(vel[1])) if isinstance(vel, (list, tuple)) and len(vel) >= 2 else (0.0, 0.0),
+                    'angular_velocity': float(ph_d.get('angular_velocity', 0.0)),
+                    'gravity': (float(grav[0]), float(grav[1])) if isinstance(grav, (list, tuple)) and len(grav) >= 2 else (0.0, 1400.0),
+                    'bounce': max(0.0, float(ph_d.get('bounce', 0.5))),
+                    'friction': max(0.0, float(ph_d.get('friction', 0.35))),
+                    'drag': max(0.0, float(ph_d.get('drag', 0.05))),
+                    'size': (float(csize[0]), float(csize[1])) if isinstance(csize, (list, tuple)) and len(csize) == 2 else None,
+                }
+        shat_raw = L.get('shatter')
+        out['shatter'] = None
+        if shat_raw is not None and shat_raw is not False:
+            sw = f'{lid}.shatter'
+            if not isinstance(shat_raw, dict):
+                self.issue('error', 'shatter: нужен словарь {at: время | "event:имя", point, space, pieces, impulse, gravity, spin, tumble, depth, side_color, fade, seed}', sw)
+            else:
+                allowed_sh = {'at', 'point', 'space', 'pieces', 'impulse', 'gravity', 'spin', 'tumble', 'depth', 'side_color', 'fade', 'seed'}
+                for k_ in shat_raw:
+                    if k_ not in allowed_sh:
+                        self.issue('error', f'неизвестное поле «{k_}» в shatter', sw, k_, allowed_sh)
+                t_at = self.time(shat_raw.get('at', out['in']), f'{sw}.at')
+                pt_raw = shat_raw.get('point')
+                pt_layer, pt_prop = None, None
+                if isinstance(pt_raw, str) and not pt_raw.startswith('='):
+                    pt_layer = pt_raw.strip()
+                elif pt_raw is not None:
+                    pt_prop = self.prop(pt_raw, f'{sw}.point', 2)
+                sp_sh = str(shat_raw.get('space', 'auto')).strip()
+                if sp_sh not in ('auto', 'uv', 'layer', 'world'):
+                    self.issue('error', f'shatter.space «{sp_sh}»: нужно auto, uv, layer или world', sw)
+                    sp_sh = 'auto'
+                g_sh = shat_raw.get('gravity', [0.0, 1450.0])
+                scol_raw = shat_raw.get('side_color')
+                scol = None if scol_raw in (None, 'auto') else color(scol_raw)
+                out['shatter'] = {
+                    'at': float(t_at),
+                    'point': pt_prop,
+                    'point_layer': pt_layer,
+                    'space': sp_sh,
+                    'pieces': max(4, min(160, int(shat_raw.get('pieces', 24)))),
+                    'impulse': float(shat_raw.get('impulse', 650.0)),
+                    'gravity': (float(g_sh[0]), float(g_sh[1])) if isinstance(g_sh, (list, tuple)) and len(g_sh) >= 2 else (0.0, 1450.0),
+                    'spin': float(shat_raw.get('spin', 240.0)),
+                    'tumble': float(shat_raw.get('tumble', 3.0)),
+                    'depth': max(0.0, float(shat_raw.get('depth', 6.0))),
+                    'side_color': scol,
+                    'fade': max(0.0, float(shat_raw.get('fade', 0.0))),
+                    'seed': int(shat_raw.get('seed', 7)),
+                }
         out['effects'] = []
         for n, fx in enumerate(L.get('effects') or []):
             name = fx.get('type') if isinstance(fx, dict) else fx
@@ -1487,6 +2390,23 @@ class Film:
                         out['cam_over'] = {k: self.prop(cam[k], f'{lid}.camera.{k}', 3 if k in ('position', 'look_at') else None) if k in cam else None
                                            for k in ('position', 'look_at', 'fov', 'lens', 'focus')}
                 out['cuts'] = sorted(self.time(c, f'{lid}.cuts') for c in (L.get('cuts') or []))
+                ufl = L.get('use_film_lights', False)
+                if isinstance(ufl, (list, tuple)):
+                    out['use_film_lights'] = tuple(str(x).strip() for x in ufl)
+                else:
+                    out['use_film_lights'] = bool(ufl)
+                occ_raw = L.get('occlude_by')
+                out['occlude_by'] = None
+                if occ_raw is not None:
+                    if isinstance(occ_raw, str):
+                        out['occlude_by'] = {'layer': occ_raw.strip(), 'depth': 0.0}
+                    elif isinstance(occ_raw, dict) and 'layer' in occ_raw:
+                        for k_ in occ_raw:
+                            if k_ not in ('layer', 'depth'):
+                                self.issue('error', f'scene3d.occlude_by.{k_}: есть layer, depth', f'{lid}.occlude_by')
+                        out['occlude_by'] = {'layer': str(occ_raw['layer']).strip(), 'depth': float(occ_raw.get('depth', 0.0))}
+                    else:
+                        self.issue('error', 'scene3d.occlude_by: укажите id 2D-слоя или {layer: id, depth: смещение}', f'{lid}.occlude_by')
                 for pr in [x[2] for x in out['over'] + out['lit'] + out['mts']] + [v for v in (out['cam_over'] or {}).values() if v is not None]:
                     pr.film, pr.t_in = self, 0.0
         elif t == 'svg':                                       # a vector picture from a file: kadr/svg.py
@@ -1597,6 +2517,10 @@ class Film:
         extra += [st_d.get('dash_offset'), st_d.get('taper_start'), st_d.get('taper_end'), st_d.get('taper_min')]
         extra += list((out.get('repeat') or {}).values()) + list((out.get('wiggle_paths') or {}).values())
         extra += [v for it in (out.get('paths') or []) for v in it.values()]
+        if out.get('popout') is not None:
+            extra.append(out['popout']['split'])
+        if out.get('shatter') is not None and out['shatter'].get('point') is not None:
+            extra.append(out['shatter']['point'])
         for v in list(out.values()) + extra:                   # formulas know when their layer began (lt)
             if isinstance(v, Prop):
                 v.t_in = out['in']
@@ -1669,6 +2593,9 @@ class Film:
             if body.get('from') == 'figure':                   # a block figure of a scene (kadr/figure.py): its values are the kit's
                 from . import figure
                 base = dict(figure.DEFAULTS)
+            elif body.get('from') in ('avatar', 'face'):       # 2D avatar face & head channels (kadr/avatar.py)
+                base = {'lid': 0.0, 'lx': 0.0, 'ly': 0.0, 'up': 0.0, 'worry': 0.0, 'smile': 0.0,
+                        'open': 0.0, 'mouth': 0.0, 'hy': 0.0, 'hp': 0.0, 'hr': 0.0}
             elif body.get('from'):                             # the values and what they are at rest come with the puppet's rig
                 rp = self.resolve(str(body['from']))
                 if not os.path.exists(rp):
@@ -1755,6 +2682,21 @@ class Film:
                     self.issue('error', f'формула читает pose("{name}", …), а в film.poses такой нет', where, name, set(self.poses))
                 elif what not in P['defaults']:
                     self.issue('error', f'у позы «{name}» нет значения «{what}»', where, what, set(P['defaults']))
+                else:
+                    lid_ref = where.split('.')[0]
+                    if lid_ref in self._by_id:
+                        fc = self
+                        while fc is not None:
+                            for ev in getattr(fc, 'events', {}).values():
+                                if name in ev['poses']:
+                                    ev['auto_layers'].add(lid_ref)
+                            fc = fc._parent_film
+            for q, ename in re.findall(r'''(?<![\w.])(?:event|impulse)\(\s*(['"])(.+?)\1''', src):
+                ev = self._find_event(ename)
+                if ev is None:
+                    self.issue('error', f'формула ссылается на событие «{ename}», которого нет в film.events', where, ename, self._known_events())
+                else:
+                    self._note_event_ref(ev, where)
             if re.search(r'(?<![\w.])(amp|band)\(', src):   # a sound named in a formula must be there
                 _sound().check_formula(self, src, where)
             for m in re.finditer(r'''(?<![\w.])track\(\s*(['"])(.+?)\1\s*(?:,\s*(['"])(.+?)\3\s*)?\)(?:\.at\([^)]*\))?(?:\.(\w+))?''', src):
@@ -1764,6 +2706,46 @@ class Film:
                     self.issue('error', str(e), where)
                 if m.group(5) and m.group(5) not in _track().PROPS:
                     self.issue('error', f'у трека нет свойства «{m.group(5)}»', where, m.group(5), set(_track().PROPS))
+        for where, lid, tlid in getattr(self, '_ik_targets', ()):
+            if tlid not in self._by_id:
+                self.issue('error', f'цель IK ссылается на слой «{tlid}», которого нет в этой композиции', where, tlid, set(self._by_id))
+            elif tlid == lid:
+                self.issue('error', 'цепочка IK не может целиться в свой собственный слой', where)
+        for ename, ev in getattr(self, 'events', {}).items():
+            for elid in ev['layers']:
+                if elid not in self._by_id:
+                    self.issue('error', f'layers события «{ename}»: нет слоя «{elid}» в этой композиции', ev['where'], elid, set(self._by_id))
+        for lname, lt in getattr(self, 'lights', {}).items():
+            if lt['layer'] is not None and lt['layer'] not in self._by_id:
+                self.issue('error', f'источник света «{lname}» ссылается на слой «{lt["layer"]}», которого нет в этой композиции', lt['where'], lt['layer'], set(self._by_id))
+        known_lights = set(self.all_light_names())
+        for L in self.layers:
+            for fx in L.get('effects') or ():
+                if fx['name'] in ('relight', 'crystal_glass'):
+                    ln = str(fx['p'].get('light') or '').strip()
+                    if ln and ln not in known_lights:
+                        self.issue('error', f'{fx["name"]}.light: в film.lights нет источника «{ln}»', L['id'], ln, known_lights)
+            if L.get('occlude_by') is not None:
+                olid = L['occlude_by']['layer']
+                if olid not in self._by_id:
+                    self.issue('error', f'occlude_by: нет слоя «{olid}» в этой композиции', L['id'], olid, set(self._by_id))
+                elif olid == L['id']:
+                    self.issue('error', 'occlude_by: слой не может перекрывать сам себя', L['id'])
+            if L.get('shatter') is not None and L['shatter'].get('point_layer'):
+                plid = L['shatter']['point_layer']
+                if plid not in self._by_id:
+                    self.issue('error', f'shatter.point: нет слоя «{plid}» в этой композиции', L['id'], plid, set(self._by_id))
+            ufl = L.get('use_film_lights')
+            if isinstance(ufl, tuple):
+                for ln in ufl:
+                    if ln not in known_lights:
+                        self.issue('error', f'use_film_lights: в film.lights нет источника «{ln}»', L['id'], ln, known_lights)
+        for a_tr in getattr(self, 'audio', ()):
+            if a_tr.get('pan_to') and a_tr['pan_to'] not in self._by_id:
+                self.issue('error', f'pan_to: нет слоя «{a_tr["pan_to"]}» в этой композиции', a_tr['where'], a_tr['pan_to'], set(self._by_id))
+        for fl in getattr(self, 'foley', ()):
+            if fl['layer'] not in self._by_id:
+                self.issue('error', f'film.foley: нет слоя «{fl["layer"]}» в этой композиции', fl['where'], fl['layer'], set(self._by_id))
 
     def cutout(self, lid, L):
         """`cutout: true | {invert, feather}` on a video or image layer → the layer with a matte, and the hidden layer
@@ -1896,7 +2878,7 @@ class Film:
             return v
         if isinstance(v, (int, float)) or (isinstance(v, str) and v.startswith('=')) or \
                 (isinstance(v, (list, tuple)) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)) or \
-                (isinstance(v, dict) and v and all(k == 'ease' or not isinstance(k, str) or k.startswith('word:') or k.startswith('=') for k in v)):
+                (isinstance(v, dict) and v and all(k == 'ease' or not isinstance(k, str) or k.startswith(('word:', 'beat:', 'event:', '=')) for k in v)):
             return self.prop(v, where)
         return v
 

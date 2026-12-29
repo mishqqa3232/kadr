@@ -129,12 +129,22 @@ class GpuRenderer(Renderer):
                                'лежат на устройстве того потока. Создавайте GpuRenderer в том же потоке, где просите кадры '
                                '(или держите один поток для всей работы с GPU, как kadr serve)')
         layers = self.seen(t)
+        # Free GPU textures of layers that have already ended so long multi-scene films never leak VRAM
+        if self._tcache:
+            for tk in [k_ for k_ in self._tcache if isinstance(k_, tuple) and len(k_) >= 2
+                       and k_[1] in self._ids and self._ids[k_[1]]['out'] <= t]:
+                del self._tcache[tk]
+            while len(self._tcache) > 24:
+                del self._tcache[next(iter(self._tcache))]
         n = 0                                                  # the bottom run of still layers is composited once
         while n < len(layers) and self.static(layers[n][0], t):
             n += 1
         key = tuple(L['id'] for L, _ in layers[:n])
         cached = bool(n) and key in self._gplates
-        canvas = kc.copy(self._gplates[key]) if cached else kc.new_img(self.W, self.H, [*map(float, self.f.background), 1.0])
+        is_lin = bool(getattr(self.f, 'linear_light', False))
+        from .render import _srgb_to_lin255
+        bg_init = _srgb_to_lin255(self.f.background) if is_lin else self.f.background
+        canvas = kc.copy(self._gplates[key]) if cached else kc.new_img(self.W, self.H, [*map(float, bg_init), 1.0])
         for j, (L, p) in enumerate(layers):
             if j < n and cached:
                 continue
@@ -145,15 +155,28 @@ class GpuRenderer(Renderer):
             self.layer(canvas, L, p, t)
         if n == len(layers) and n and not cached:
             self._gplates[key] = kc.copy(canvas)
+        if getattr(self.f, 'filmic', None) is not None and self.ox == 0 and self.oy == 0:
+            from . import shader
+            fxo = Fx(1.0, t, t, self.k, (0, 0), None, np.eye(2))
+            fxo.frame = (self.W, self.H)
+            fm = {**self.f.filmic, 'is_linear': 1.0 if is_lin else 0.0}
+            canvas, _ = shader.run(shader.internal('filmic_out'), canvas, fm, fxo, grow=0, half=False)
+        elif is_lin and self.ox == 0 and self.oy == 0:
+            canvas = self._lin_pass(canvas, to_srgb=True)
         return canvas
 
     def frame_comp(self, t):
         """the canvas of this film as a nested comp: over a transparent ground unless the comp has a background
         (render.py frame_rgba)"""
+        from .render import _srgb_to_lin255
+        is_lin = bool(getattr(self.f, 'linear_light', False))
         bg = self.f.background
-        canvas = kc.new_img(self.W, self.H, [*map(float, bg), 1.0] if bg is not None else [0.0, 0, 0, 0])
+        bg_c = [*map(float, _srgb_to_lin255(bg) if is_lin else bg), 1.0] if bg is not None else [0.0, 0, 0, 0]
+        canvas = kc.new_img(self.W, self.H, bg_c)
         for L, p in self.order(t):
             self.layer(canvas, L, p, t)
+        if is_lin:
+            canvas = kc.pm(self._lin_pass(self._plain(canvas, 1.0), to_srgb=True), 0)
         return canvas
 
     def frame_rgba_start(self, t):
@@ -261,12 +284,14 @@ class GpuRenderer(Renderer):
             bcov = J @ np.diag([bvx * bvx, bvy * bvy]) @ J.T
             bx, by = (v / 3 for v in cov_reach(bcov))
         dof = camera_dof(self.f, L, p, t) * k
-        if dof > 0.05:
+        cam_bokeh = (self.f.camera.get('bokeh') if self.f.camera is not None else None) if dof > 0.35 else None
+        if dof > 0.05 and cam_bokeh is None:
             bx, by = math.hypot(bx, dof), math.hypot(by, dof)
             if bcov is not None:
                 bcov = bcov + np.eye(2) * (dof * dof)
         fxs = [(fx, {n: (v.at(t) if isinstance(v, Prop) else v) for n, v in fx['p'].items()}) for fx in (L.get('effects') or [])]
-        reach = 3 * max(bx, by) + sum(fx['def'][2](pv, jmax if pv.get('space') == 'layer' else sk) for fx, pv in fxs if fx['def'][2])
+        bokeh_grow = (int(math.ceil(dof * max(1.0, 1.0 / cam_bokeh['anamorphic']))) + 2) if cam_bokeh is not None else 0
+        reach = 3 * max(bx, by) + bokeh_grow + sum(fx['def'][2](pv, jmax if pv.get('space') == 'layer' else sk) for fx, pv in fxs if fx['def'][2])
         reach += max([3 * sh['blur'].at(t) * (jmax if sh.get('space') == 'layer' else sk) / 2 +
                       (max(map(abs, sh['offset'].at(t))) + max(0.0, sh['spread'].at(t))) * max(sk, jmax) for sh in (L.get('shadow') or [])], default=0)
         M = None
@@ -275,15 +300,17 @@ class GpuRenderer(Renderer):
             M = self.layer_matte(mlist, t)
             if M is None:
                 return
-        maps = [(kc.copy(canvas) if fx['map'] == 'backdrop' else self.fx_map(fx['map'], t)) if fx.get('map') else None for fx, _ in fxs]
+        is_lin = bool(getattr(self.f, 'linear_light', False))
+        maps = [((kc.pm(self._lin_pass(self._plain(canvas, 1.0), to_srgb=True), 0) if is_lin else kc.copy(canvas)) if fx['map'] == 'backdrop' else self.fx_map(fx['map'], t)) if fx.get('map') else None for fx, _ in fxs]
         self._pad = int(math.ceil(reach))
         # a plain layer (nothing done to its picture after it is made) is laid onto the canvas by the kernel that makes it
-        plain = (L['type'] != 'adjustment' and max(bx, by) <= 0.25 and not L.get('filter') and not fxs and not L.get('shadow') and M is None
+        is_shat = L.get('shatter') is not None and t >= L['shatter']['at'] - 1e-7
+        plain = (L['type'] != 'adjustment' and not is_shat and not is_lin and max(bx, by) <= 0.25 and cam_bokeh is None and not L.get('filter') and not fxs and not L.get('shadow') and M is None
                  and L.get('blend', 'normal') == 'normal' and L.get('clip_effects', True))
         outer = self._sink
         try:
             if L['type'] == 'adjustment':                      # AE Adjustment Layer: GPU copy of canvas underneath
-                ras = (0, 0, kc.copy(canvas), PM, 1.0)
+                ras = (0, 0, (self._lin_pass(self._plain(canvas, 1.0), to_srgb=True) if is_lin else kc.copy(canvas)), None if is_lin else PM, 0.0 if is_lin else 1.0)
             else:
                 n, h = self.mb_samples(L, t)
                 if n <= 1:
@@ -317,6 +344,16 @@ class GpuRenderer(Renderer):
             X0, Y0 = X0 - Rx, Y0 - Ry
         if k and (L.get('filter') or fxs or (L.get('shadow') and k != 1)):
             im, k = self._plain(im, k), 0.0                    # these need the colour itself
+        if cam_bokeh is not None:
+            from . import shader
+            if k:
+                im, k = self._plain(im, k), 0.0
+            fx_bk = Fx(sk, t, t - L['in'], self.k, (X0, Y0), self._raster_inv(L, p, t), J)
+            fx_bk.frame = (self.W, self.H)
+            bk_p = {'radius': float(dof * 1.35), 'anamorphic': cam_bokeh['anamorphic'],
+                    'highlights': cam_bokeh['highlights'], 'threshold': cam_bokeh['threshold']}
+            im, gx_b = shader.run(shader.internal('anamorphic_bokeh'), im, bk_p, fx_bk, grow=bokeh_grow)
+            X0, Y0 = X0 - gx_b, Y0 - gx_b
         if L.get('filter'):
             im = kc.grade(im, [(GRADE_OPS[k_], float(v.at(t))) for k_, v in L['filter']])
         flat_done = L['id'] in self._flat_fx                   # drawn flat: its layer-space effects are on already
@@ -327,6 +364,7 @@ class GpuRenderer(Renderer):
             if getattr(fx['def'][0], 'kadr_gpu', False):       # a shader: the picture never leaves the GPU
                 fxo = Fx(sk, t, t - L['in'], self.k, (X0, Y0), self._raster_inv(L, p, t), J)
                 fxo.frame, fxo.map, fxo.pivot = (self.W, self.H), mp, self._fx_pivot(fxo.inv, p)
+                fxo.film, fxo.ox, fxo.oy = self.f, self.ox, self.oy
                 got = fx['def'][0](im, pv, fxo)
                 im, gx = got if isinstance(got, tuple) else (got, 0)
                 X0, Y0 = X0 - gx, Y0 - gx
@@ -344,6 +382,11 @@ class GpuRenderer(Renderer):
                 im = kc.tint(im, 0, f3(pv['black']), f3(pv['white']), float(pv['amount'])) if name == 'tint' else \
                     kc.tint(im, 1, f3(pv['color']), [0.0, 0.0, 0.0], float(pv['amount']))
                 continue
+            if ((name == 'directional_blur' and float(pv.get('length', 0)) <= 1e-3) or
+                    (name == 'light_sweep' and float(pv.get('intensity', 0)) <= 1e-3) or
+                    (name == 'rim_light' and float(pv.get('strength', 0)) <= 1e-3) or
+                    (name in ('lens_blur', 'glow') and (float(pv.get('radius', 0)) <= 1e-3 or float(pv.get('strength', 1)) <= 1e-3))):
+                continue
             arr = im.download()
             got = fx['def'][0](np.ascontiguousarray(arr[..., :3]), np.ascontiguousarray(arr[..., 3:]), pv,
                                Fx(sk, t, t - L['in'], self.k, (X0, Y0), self._raster_inv(L, p, t), J))
@@ -352,7 +395,9 @@ class GpuRenderer(Renderer):
                 gx, gy = got[2] if isinstance(got[2], tuple) else (got[2], got[2])
                 X0, Y0 = X0 - gx, Y0 - gy
             im = self.up((0, 0, rgb, a))[2]
+        from .render import _srgb_to_lin255
         for sh in L.get('shadow') or []:
+            sh_col = [float(c) for c in (_srgb_to_lin255(sh['color']) if is_lin else sh['color'])]
             sb, so, sop = sh['blur'].at(t), sh['offset'].at(t), sh['opacity'].at(t)
             scov = None
             if sh.get('space') == 'layer':
@@ -378,18 +423,22 @@ class GpuRenderer(Renderer):
                 sa = self._gblur_cov(kc.padded(base, base.w + 2 * R, base.h + 2 * R, R, R), scov, (dx, dy))
                 if sh['outside']:
                     kc.cut_under(sa, im, R + g + X0 - WX0, R + g + Y0 - WY0)
-                kc.composite(canvas, sa, WX0 - R - g, WY0 - R - g, sop * op, clip, M, 0, 0, 0, [float(c) for c in sh['color']])
+                kc.composite(canvas, sa, WX0 - R - g, WY0 - R - g, sop * op, clip, M, 0, 0, 0, sh_col)
                 continue
             R = int(math.ceil(3 * sig + max(abs(dx), abs(dy)))) + 1
             if M is None:                                      # blurred, cut and laid on in two or three passes
                 kc.shadow(canvas, src, float(sig), float(dx), float(dy), R, WX0 - R, WY0 - R, float(sop * op), clip,
-                          [float(c) for c in sh['color']], bool(sh['outside']), float(sp), im, X0 - WX0, Y0 - WY0)
+                          sh_col, bool(sh['outside']), float(sp), im, X0 - WX0, Y0 - WY0)
                 continue
             base, g = (kc.spread(src, float(sp)), int(math.ceil(abs(sp))) + 1) if abs(sp) >= 1e-6 else (src, 0)
             sa = kc.gauss(kc.padded(base, base.w + 2 * R, base.h + 2 * R, R, R), sig, sig, dx, dy)
             if sh['outside']:
                 kc.cut_under(sa, im, R + g + X0 - WX0, R + g + Y0 - WY0)
-            kc.composite(canvas, sa, WX0 - R - g, WY0 - R - g, sop * op, clip, M, 0, 0, 0, [float(c) for c in sh['color']])
+            kc.composite(canvas, sa, WX0 - R - g, WY0 - R - g, sop * op, clip, M, 0, 0, 0, sh_col)
+        if is_lin:
+            if k:
+                im, k = self._plain(im, k), 0.0
+            im = self._lin_pass(im, to_srgb=False)
         if L['type'] == 'adjustment' and L.get('blend', 'normal') == 'normal' and not L.get('shadow'):
             adj_c = kc.copy(canvas) if self.f.background is not None else kc.new_img(canvas.w, canvas.h, [0.0, 0.0, 0.0, 0.0])
             kc.composite(adj_c, im, X0, Y0, 1.0, None, None, 0, 0, 0, None, float(k))
@@ -452,6 +501,24 @@ class GpuRenderer(Renderer):
     def matte(self, mt, t):
         S = self._ids[mt['src']]
         p = place(self.f, S, t) if S['type'] != 'camera' else None
+        if mt['mode'] == 'popout':
+            if p is None:
+                return None
+            sp_val = round(float(mt['split'].at(t)), 5)
+            can_cache = self.static(S, t)
+            pkey = ('pop_m', S['id'], mt['side'], sp_val, mt.get('feather', 0.0), self.W, self.H, self.ox, self.oy, self.k)
+            if can_cache and pkey in self._tcache:
+                return self._tcache[pkey]
+            c = kc.new_img(self.W, self.H, [0.0, 0, 0, 0])
+            self.layer(c, S, p, t)
+            free_buf = self._popout_free_rgba(S, p, mt, t)
+            if free_buf is not None:
+                free_im = kc.from_skia(np.ascontiguousarray(free_buf), 1)
+                kc.composite(c, free_im, 0, 0, 1.0, None, None, 0, 0, 0, None, 0.0)
+            res = kc.matte(c, False, False)
+            if can_cache:
+                self._tcache[pkey] = res
+            return res
         inv = mt['mode'].endswith('_inverted')
         if p is None:
             return kc.new_img(self.W, self.H, [1.0, 0, 0, 0]) if inv else None
@@ -476,12 +543,21 @@ class GpuRenderer(Renderer):
         finally:
             self._pad = pad
             self.ox, self.oy, self.W, self.H = view
+        if getattr(self.f, 'linear_light', False):
+            return x0, y0, self._lin_pass(self._plain(c, 1.0), to_srgb=True), None, None
         return x0, y0, c, PM, 1.0
+
+    def _lin_pass(self, im, to_srgb=False):
+        from . import shader
+        fxo = Fx(1.0, 0.0, 0.0, self.k, (0, 0), None, np.eye(2))
+        fxo.frame = (im.w, im.h)
+        return shader.run(shader.internal('lin_codec'), im, {'dir': 1.0 if to_srgb else 0.0}, fxo, grow=0, half=False)[0]
 
     def _motion_blur(self, L, t, n, h):
         """n placements over the shutter, averaged (premultiplied). A picture placed through a matrix in every sample —
         the same prepared picture, only the matrix moving — is drawn in one pass for all samples (project_mb); other
         samples are drawn one by one into an accumulator"""
+        is_lin = bool(getattr(self.f, 'linear_light', False))
         acc, box, got = None, None, 0
         plan = []                                              # (picture, w, h, inverse, box) of samples noted, in order
         order = [0, n - 1] + list(range(1, n - 1)) if n > 2 else list(range(n))
@@ -492,7 +568,7 @@ class GpuRenderer(Renderer):
                 q = place(self.f, L, ts)
                 if q is None:
                     continue
-                self._sink = Sink(plan, None, L, 4)
+                self._sink = None if is_lin else Sink(plan, None, L, 4)
                 self._sampling += 1                            # one moment: nothing inside is blurred again
                 try:
                     r = self._draw_at(L, ts, q, tc=t if (L['type'] == 'video' or L.get('seq')) else ts)
@@ -507,7 +583,11 @@ class GpuRenderer(Renderer):
                     continue
                 X0, Y0, im, k = g
                 acc, box = self._acc_add(acc, box, X0, Y0, im.w, im.h)
-                if k not in (0.0, 1.0):
+                if is_lin:
+                    if k:
+                        im, k = self._plain(im, k), 0.0
+                    im = self._lin_pass(im, to_srgb=False)
+                elif k not in (0.0, 1.0):
                     im, k = self._plain(im, k), 0.0
                 kc.accumulate(acc, im, X0 - box[0], Y0 - box[1], k == 1.0)
         finally:
@@ -523,6 +603,10 @@ class GpuRenderer(Renderer):
         if plan and acc is None and not mips and all(p[0] is plan[0][0] and p[1:3] == plan[0][1:3] and p[5] == plan[0][5] for p in plan):
             pic, w, h = plan[0][:3]
             bx = [min(p[4][0] for p in plan), min(p[4][1] for p in plan), max(p[4][2] for p in plan), max(p[4][3] for p in plan)]
+            if is_lin:
+                lpic = self._lin_pass(pic, to_srgb=False)
+                out_im = self._lin_pass(kc.project_mb(lpic, w, h, [p[3] for p in plan], bx, 1.0 / got, False, plan[0][5]), to_srgb=True)
+                return bx[0], bx[1], out_im, None, None
             return bx[0], bx[1], kc.project_mb(pic, w, h, [p[3] for p in plan], bx, 1.0 / got, self._plain_rect(L), plan[0][5]), None, None
         groups = {}                                            # mip samples of one pyramid: summed in one pass each
         for e in plan:
@@ -532,12 +616,20 @@ class GpuRenderer(Renderer):
             bx = [min(e[3][0] for e in g), min(e[3][1] for e in g), max(e[3][2] for e in g), max(e[3][3] for e in g)]
             acc, box = self._acc_add(acc, box, bx[0], bx[1], bx[2] - bx[0], bx[3] - bx[1])
             kc.mip(*g[0][1], [e[2] for e in g], bx, list(g[0][4]), g[0][5], acc, bx[0] - box[0], bx[1] - box[1], 1, k=1.0)
+        lin_pics = {}
         for e in plan:                                         # mixed or changing pictures: one by one after all
             if e[0] == 'mip':
                 continue
             pic, w, h, inv, (X0, Y0, X1, Y1), crop = e
+            if is_lin:
+                pid = id(pic)
+                if pid not in lin_pics:
+                    lin_pics[pid] = self._lin_pass(pic, to_srgb=False)
+                pic = lin_pics[pid]
             acc, box = self._acc_add(acc, box, X0, Y0, X1 - X0, Y1 - Y0)
             kc.project(pic, w, h, inv, [X0, Y0, X1, Y1], acc, X0 - box[0], Y0 - box[1], 1, crop=crop)
+        if is_lin:
+            return box[0], box[1], self._lin_pass(self._plain(acc, 1.0 / got), to_srgb=True), None, None
         return box[0], box[1], acc, PM, 1.0 / got
 
     @staticmethod
@@ -661,7 +753,7 @@ class GpuRenderer(Renderer):
         key = ('psrc', path, _mtime(path), crop, grade)        # a file rewritten under the same name is read again
         hit = self._src8.get(key)
         if hit is None:
-            if len(self._src8) > 48:
+            if len(self._src8) > 20:
                 self._src8.pop(next(iter(self._src8)))
             hit = self._src8[key] = self._prepared(path, crop, grade, False, 0) or self._cpu_plain(path, crop, grade)
         return hit
@@ -1066,6 +1158,12 @@ class GpuRenderer(Renderer):
         key = ('mip', id(pk))
         hit = self._src8.get(key)
         if hit is None or hit[1] is not pk:
+            # Cap mip/pyramid entries in _src8 so moving 3D planes never leak VRAM
+            while sum(1 for k_ in self._src8 if isinstance(k_, tuple) and k_[0] in ('mip', 'pyr')) >= 4:
+                for k_ in list(self._src8):
+                    if isinstance(k_, tuple) and k_[0] in ('mip', 'pyr'):
+                        del self._src8[k_]
+                        break
             hit = self._src8[key] = (kc.upload(pk, half=True), pk)
         return self._mip_placed(self._sink_for(L), (hit[0], size0[0], size0[1], len(lv), float(w), float(h)), M, r, tm, wrap)
 
@@ -1075,6 +1173,11 @@ class GpuRenderer(Renderer):
         key = ('pyr', id(pic))
         hit = self._src8.get(key)
         if hit is None or hit[1] is not pic:
+            while sum(1 for k_ in self._src8 if isinstance(k_, tuple) and k_[0] in ('mip', 'pyr')) >= 4:
+                for k_ in list(self._src8):
+                    if isinstance(k_, tuple) and k_[0] in ('mip', 'pyr'):
+                        del self._src8[k_]
+                        break
             a = pic.download()
             lv = mip.pyramid(np.concatenate([a[..., :3] * a[..., 3:], a[..., 3:]], -1))
             hit = self._src8[key] = (kc.upload(mip.packed(lv), half=True), pic, len(lv))
@@ -1188,7 +1291,7 @@ class GpuRenderer(Renderer):
             if L['grade'] and any(k_ not in GRADE_OPS for k_, _ in L['grade']):   # colour balance: the CPU grade, as before
                 src, gr = kc.upload_source(np.ascontiguousarray(apply_grade(a, L['grade'])), PAD), None
             self._vup[vkey] = (fr, src, gr)                    # fr kept alive: its id can't be reused while cached
-            while len(self._vup) > 12:
+            while len(self._vup) > 4:
                 del self._vup[next(iter(self._vup))]
         cover = [X0 - ix0, Y0 - iy0, X0 + w - ix0, Y0 + h - iy0]
         sk = self._sink_for(L)
@@ -1223,7 +1326,7 @@ class GpuRenderer(Renderer):
     def _source(self, path, crop, grade, flip):
         key = (path, _mtime(path), crop, grade, flip)
         if key not in self._src8:
-            if len(self._src8) > 64:                           # GPU memory: keep the pictures of the moment (a reel has dozens)
+            if len(self._src8) > 24:                           # GPU memory: keep the pictures of the moment
                 self._src8.pop(next(iter(self._src8)))
             got = self._prepared(path, crop, grade, flip, PAD)
             if got is None:

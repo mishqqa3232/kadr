@@ -150,6 +150,104 @@ def rim_light(im, pv, fx):
     return shader.run(shader.internal('rim_mix'), im, {'color': pv['color'], 'strength': pv['strength']}, fx2, grow=0)
 
 
+@gpu_effect('relight', {
+    'light': '', 'at': [540.0, 960.0], 'z': 140.0, 'color': (34, 255, 153),
+    'intensity': 1.2, 'radius': 360.0, 'bump': 28.0, 'bevel': 18.0,
+    'specular': 0.30, 'shininess': 22.0, 'occlusion': 0.45, 'ambient': 1.0, 'normal_map': False,
+}, takes_map=True, timed=True)
+def relight(im, pv, fx):
+    """Локальный 2.5D-источник света по карте глубины/нормалей (`map: слой_глубины`) или собственному рельефу вырезки, с затуханием по расстоянию и окклюзией; поддерживает общие источники `film.lights` (`light: имя`)"""
+    import kadr_core as kc
+    l_xy = pv['at']
+    l_z = float(pv['z'])
+    l_col = pv['color']
+    l_int = float(pv['intensity'])
+    l_rad = float(pv['radius'])
+    lname = str(pv.get('light') or '').strip()
+    film = getattr(fx, 'film', None)
+    if lname and film is not None:
+        info = film.eval_light(lname, fx.t)
+        if info is not None:
+            l_xy = info['xy']
+            l_z = info['z']
+            l_col = info['color']
+            l_int = info['intensity']
+            l_rad = info['radius']
+    if l_int <= 1e-5 and abs(float(pv['ambient']) - 1.0) <= 1e-5:
+        return im, 0
+
+    k = float(getattr(fx, 'k', 1.0))
+    ox = float(getattr(fx, 'ox', 0.0))
+    oy = float(getattr(fx, 'oy', 0.0))
+    r_xy = [float(l_xy[0]) * k - ox, float(l_xy[1]) * k - oy]
+    r_z = float(l_z) * k
+    r_rad = max(1.0, float(l_rad) * k)
+    bump_px = max(0.0, float(pv['bump']) * fx.scale)
+    step_px = max(1.5, 2.5 * k)
+
+    ext_map = getattr(fx, 'map', None)
+    if ext_map is not None:
+        mode = 2.0 if pv.get('normal_map') else 1.0
+        fx2 = _with(fx, map=ext_map, map_origin=(0.0, 0.0))
+    else:
+        mode = 0.0
+        sig = max(1.2, float(pv['bevel']) * fx.scale * 0.5)
+        dome = kc.gauss(kc.pm(im, 0), sig, sig)
+        fx2 = _with(fx, map=dome, map_origin=fx.origin)
+
+    return shader.run(shader.internal('relight'), im, {
+        'light_xy': r_xy, 'light_z': r_z, 'color': l_col,
+        'intensity': l_int, 'radius': r_rad, 'bump': bump_px,
+        'specular': float(pv['specular']), 'shininess': float(pv['shininess']),
+        'occlusion': float(pv['occlusion']), 'ambient': float(pv['ambient']),
+        'mode': mode, 'step_px': step_px,
+    }, fx2, grow=0)
+
+
+@gpu_effect('crystal_glass', {
+    'refract': 24.0, 'ior': 0.0, 'dispersion': 0.38, 'bevel': 24.0, 'roughness': 4.0,
+    'tint': (234, 255, 246), 'tint_amount': 0.08, 'shine': 0.55, 'light': '',
+}, takes_map=True, timed=True)
+def crystal_glass(im, pv, fx):
+    """Физическое толстое стекло с хроматической дисперсией R/G/B на фаске (`map: backdrop` или фоновый слой), микро-шероховатостью `roughness` и зеркальным бликом Френеля (реагирует на позицию, цвет и яркость `light` из `film.lights`)"""
+    bg = getattr(fx, 'map', None)
+    if bg is None:
+        return im, 0
+    k = float(getattr(fx, 'k', 1.0))
+    ox = float(getattr(fx, 'ox', 0.0))
+    oy = float(getattr(fx, 'oy', 0.0))
+    has_lt = 0.0
+    l_xy = [220.0 * k - ox, 180.0 * k - oy]
+    l_col = (255, 255, 255)
+    shine_val = float(pv['shine'])
+    lname = str(pv.get('light') or '').strip()
+    film = getattr(fx, 'film', None)
+    if lname and film is not None:
+        info = film.eval_light(lname, fx.t)
+        if info is not None:
+            has_lt = 1.0
+            l_xy = [float(info['xy'][0]) * k - ox, float(info['xy'][1]) * k - oy]
+            l_col = info['color']
+            shine_val *= float(info['intensity'])
+    ref_px = float(pv['refract'])
+    if float(pv.get('ior', 0.0)) > 1.001:
+        ref_px *= (float(pv['ior']) - 1.0) / 0.50
+    step_px = max(1.5, float(pv['bevel']) * fx.scale * 0.16)
+    fx2 = _with(fx, map=bg, map_origin=(0.0, 0.0))
+    return shader.run(shader.internal('crystal_glass'), im, {
+        'refract': ref_px * fx.scale,
+        'dispersion': float(pv['dispersion']),
+        'roughness': float(pv['roughness']) * fx.scale,
+        'tint': pv['tint'],
+        'tint_amount': float(pv['tint_amount']),
+        'shine': shine_val,
+        'light_xy': l_xy,
+        'light_col': l_col,
+        'has_light': has_lt,
+        'step_px': step_px,
+    }, fx2, grow=0)
+
+
 @gpu_effect('alpha_stroke', {'width': 6.0, 'color': (255, 255, 255), 'opacity': 1.0, 'softness': 0.0},
             grow=lambda p, s: int(math.ceil((max(0.0, p['width']) + 3 * max(0.0, p['softness'])) * s)) + 3)
 def alpha_stroke(im, pv, fx):

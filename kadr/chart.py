@@ -323,7 +323,7 @@ def layout(L):
     else:
         x0 = (tick_w + pad * 1.5) if ax else pad
         x1 = w - pad
-        y0 = top + ((vs['size'] * 1.6) if vs or L['head'] else pad)
+        y0 = top + (((vs or {'size': 28})['size'] * 1.6) if vs or L['head'] else pad)
         y1 = h - ((lb['size'] * 1.7) if lb else pad)
     x1, y1 = max(x0 + 4, x1), max(y0 + 4, y1)
     inset = 0.0

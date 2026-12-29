@@ -253,11 +253,25 @@ def cmd_render(a, film):
                         _snd.track(L_['src'])
         except Exception:
             pass
+    n_workers = min(a.jobs, max(1, len(jobs)))
     os.environ['PYTHONSAFEPATH'] = '1'               # the workers: no module is ever taken from the current folder (a film's own folder may be a stranger's)
-    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu, a.scale)) as pool:
-        for n in pool.imap(_block, jobs):
-            done += n
-            print(f'\r{done}/{i1 - i0} кадров', end='', file=sys.stderr, flush=True)
+    if n_workers == 1:
+        # Single-block or `--jobs 1` render: run straight in-process instead of spawning a cold subprocess
+        # (avoids ~5 s Windows spawn + duplicate wgpu/DX12 device startup on short previews and tests)
+        global _film
+        try:
+            _init(film.path, a.gpu, a.scale)
+            for j in jobs:
+                done += _block(j)
+                print(f'\r{done}/{i1 - i0} кадров', end='', file=sys.stderr, flush=True)
+        finally:
+            _tl.film = None
+            _film = None
+    else:
+        with (ThreadPool if a.gpu and a.lite else Pool)(n_workers, initializer=_init, initargs=(film.path, a.gpu, a.scale)) as pool:
+            for n in pool.imap(_block, jobs):
+                done += n
+                print(f'\r{done}/{i1 - i0} кадров', end='', file=sys.stderr, flush=True)
     if a.alpha and ext == '.png':
         shutil.rmtree(tmp, ignore_errors=True)
         print(f'\r{a.out}: {i1 - i0} кадров с прозрачностью за {time.time() - t0:.1f} с', file=sys.stderr)
@@ -275,7 +289,7 @@ def cmd_render(a, film):
     subprocess.run(cmd, check=True)
     shutil.rmtree(tmp, ignore_errors=True)
     dt = time.time() - t0
-    print(f'\r{a.out}: {i1 - i0} кадров за {dt:.1f} с ({dt / max(1, i1 - i0) * 1000:.0f} мс/кадр, {a.jobs} {"потоков" if a.gpu and a.lite else "процессов"})', file=sys.stderr)
+    print(f'\r{a.out}: {i1 - i0} кадров за {dt:.1f} с ({dt / max(1, i1 - i0) * 1000:.0f} мс/кадр, {n_workers} {"потоков" if a.gpu and a.lite and n_workers > 1 else "процесс" if n_workers == 1 else "процессов"})', file=sys.stderr)
 
 
 def cmd_srt(a, film):

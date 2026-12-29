@@ -22,6 +22,42 @@ def ranges(frames):
     return out
 
 
+def event_jerk_frames(film, L):
+    """Frame indices where a sudden velocity change on layer `L` is an expected impact from `film.events`
+    (only inside each event's narrow window; random jerks elsewhere on the same layer are still reported)."""
+    from .render import effective_z
+    fps = film.fps
+    chain_ids = set()
+    exempt = set()
+    q = L
+    while q is not None:
+        chain_ids.add(q['id'])
+        for pkey in ('position', 'shift'):
+            pr = q.get(pkey)
+            for tb in getattr(pr, 'bounce_times', ()):
+                ib = int(round(tb * fps))
+                for fi in range(ib - 2, ib + 3):
+                    exempt.add(fi)
+        q = q.get('parent_layer')
+    cam_id = film.camera['id'] if getattr(film, 'camera', None) is not None else None
+    uses_cam = cam_id is not None and effective_z(L, L['in']) is not None
+    f = film
+    while f is not None:
+        for ev in (getattr(f, 'events', None) or {}).values():
+            who = (ev['layers'] | ev['collide_pair']) if ev.get('explicit_layers') else (ev['auto_layers'] | ev['collide_pair'])
+            if (chain_ids & who) or (uses_cam and cam_id in who):
+                i_ev = int(round(ev['t'] * fps))
+                w_f = ev['window_frames']
+                if w_f is None:
+                    pre_f, post_f = max(2, int(round(0.07 * fps))), max(4, int(round(0.20 * fps)))
+                else:
+                    pre_f, post_f = w_f, w_f + 1
+                for fi in range(i_ev - pre_f, i_ev + post_f + 1):
+                    exempt.add(fi)
+        f = getattr(f, '_parent_film', None)
+    return exempt
+
+
 def top_edge(film, L, t, p):
     """the layer's top side on screen as a vector (from its left corner to its right one), px — how large the layer
     is and which way it is turned, in two numbers that change smoothly when it turns, grows or flips over in 3D.
@@ -253,7 +289,8 @@ def run(film, strict=False, safe=None, contrast=False, avoid_faces=False, pacing
         issues.append(Issue('warn', 'у слоёв есть z, но нет камеры — z игнорируется'))
 
     # Service map layers (*.depth.png / *.matte.*) accidentally left visible on screen instead of visible: false
-    stencils = {m['src'] for L in film.layers for m in (L.get('mattes') or ([L['matte']] if L.get('matte') else []))}
+    stencils = {m['src'] for L in film.layers for m in (L.get('mattes') or ([L['matte']] if L.get('matte') else []))
+                if m.get('mode') != 'popout'}
     map_ids = {fx['map'] for L in film.layers for fx in (L.get('effects') or []) if fx.get('map') and fx['map'] != 'backdrop'}
     for L in film.layers:
         if L['id'] in stencils or not L.get('visible', True) or L['type'] not in ('image', 'video'):
@@ -436,8 +473,10 @@ def run(film, strict=False, safe=None, contrast=False, avoid_faces=False, pacing
         # a jerk is a velocity change concentrated in one frame (a kink between keys, a start/stop without ease);
         # a smooth ease changes velocity over several frames, so its neighbours two frames away change almost as much
         # (a reframed clip is slid frame of footage by frame of footage: 24 fps footage in a 25 fps film repeats a frame a second, and the layer with it)
-        jerks = [] if L['id'] in styled or L['id'] in getattr(film, 'sound_driven', ()) or L.get('reframe') else [(i, d) for i, d in dvs_all.items()                # both neighbours must exist: a layer just appearing has no «before»
-                 if i - 2 in dvs_all and i + 2 in dvs_all and d > JERK and d > 2.5 * max(dvs_all[i - 2], dvs_all[i + 2])
+        ev_exempt = event_jerk_frames(film, L)
+        is_dyn_phys = L.get('physics') is not None and L['physics']['body'] == 'dynamic'
+        jerks = [] if L['id'] in styled or L['id'] in getattr(film, 'sound_driven', ()) or L.get('reframe') or is_dyn_phys else [(i, d) for i, d in dvs_all.items()                # both neighbours must exist: a layer just appearing has no «before»
+                 if i not in ev_exempt and i - 2 in dvs_all and i + 2 in dvs_all and d > JERK and d > 2.5 * max(dvs_all[i - 2], dvs_all[i + 2])
                  and on[i - 1] and on[i] and on[i + 1]]        # a start or a stop outside the frame, or while it is not shown (a loop's restart), is not seen
         dvs = dict(jerks)
         for a, b in ranges([i for i, _ in jerks]):

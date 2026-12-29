@@ -122,6 +122,258 @@ def fade(a, fin, fout):
     return a
 
 
+def apply_pan(x, film, track_at, pan_prop=None, pan_to=None):
+    """Equal-power stereo panning (`p in [-1, 1]`): identity at center (`p = 0`), full energy Left at `-1` and Right at `+1`."""
+    if not len(x) or (pan_prop is None and not pan_to):
+        return x
+    from .render import place
+    L_target = film._by_id.get(pan_to) if pan_to else None
+    dur_s = len(x) / SR
+    step_s = 0.01
+    m = max(2, int(math.ceil(dur_s / step_s)) + 1)
+    ts = track_at + np.linspace(0.0, dur_s, m, dtype=np.float64)
+    p_ctrl = np.zeros(m, np.float32)
+
+    last_lp = None
+    if L_target is not None:
+        # Pre-seed last_lp from nearest active timestamp if track starts slightly before layer `in`
+        pl0 = place(film, L_target, max(L_target['in'], min(float(ts[0]), L_target['out'] - 1e-4)))
+        if pl0 is not None:
+            last_lp = max(-1.0, min(1.0, (float(pl0[0]) - film.W * 0.5) / max(film.W * 0.5, 1.0) * 0.92))
+
+    for j, tau in enumerate(ts):
+        pv = 0.0
+        if L_target is not None:
+            pl = place(film, L_target, float(tau))
+            if pl is not None:
+                last_lp = max(-1.0, min(1.0, (float(pl[0]) - film.W * 0.5) / max(film.W * 0.5, 1.0) * 0.92))
+            if last_lp is not None:
+                pv += last_lp
+        if pan_prop is not None:
+            pv += float(pan_prop.at(float(tau)))
+        p_ctrl[j] = max(-1.0, min(1.0, pv))
+
+    if np.all(np.abs(p_ctrl) < 1e-5):
+        return x
+    p = np.interp(np.linspace(0.0, m - 1, len(x), dtype=np.float64), np.arange(m, dtype=np.float64), p_ctrl).astype(np.float32)
+    theta = (p + 1.0) * (math.pi * 0.25)
+    gL = (math.sqrt(2.0) * np.cos(theta)).astype(np.float32)
+    gR = (math.sqrt(2.0) * np.sin(theta)).astype(np.float32)
+    mid = 0.5 * (x[:, 0] + x[:, 1])
+    side = 0.5 * (x[:, 0] - x[:, 1]) * (1.0 - np.abs(p))
+    out = np.empty_like(x)
+    out[:, 0] = mid * gL + side
+    out[:, 1] = mid * gR - side
+    return out
+
+
+@functools.lru_cache(16)
+def _studio_room_ir(preset, decay_q):
+    """Synthesize deterministic stereo studio room impulse response `(N_ir, 2)` combining early wall reflections
+    with a decorrelated low-passed velvet-noise tail."""
+    decay = max(0.05, float(decay_q))
+    n_ir = max(256, int(round(decay * SR)))
+    ir = np.zeros((n_ir, 2), np.float32)
+
+    if preset == 'small_booth':
+        taps_ms = ((4.8, 5.4, 0.52), (8.3, 7.6, -0.38), (12.1, 13.0, 0.28), (16.4, 15.5, -0.21), (21.0, 22.3, 0.15))
+        f_cut, f_hp = 2600.0, 130.0
+    elif preset == 'cinema_hall':
+        taps_ms = ((13.5, 15.1, 0.55), (21.8, 19.9, -0.44), (31.4, 33.6, 0.36), (43.0, 40.8, 0.29),
+                   (55.2, 58.0, -0.23), (68.5, 65.4, 0.18))
+        f_cut, f_hp = 4200.0, 95.0
+    else:  # tight_studio
+        taps_ms = ((6.8, 7.7, 0.54), (11.4, 10.5, -0.40), (16.9, 18.2, 0.31), (22.6, 21.3, -0.24),
+                   (28.9, 30.4, 0.18), (35.2, 33.8, -0.14))
+        f_cut, f_hp = 3400.0, 115.0
+
+    for ms_l, ms_r, amp in taps_ms:
+        il, ir_i = int(round(ms_l * 1e-3 * SR)), int(round(ms_r * 1e-3 * SR))
+        if il < n_ir:
+            ir[il, 0] += amp
+        if ir_i < n_ir:
+            ir[ir_i, 1] += amp * 0.96
+
+    rng = np.random.default_rng(202604 + int(round(decay * 1000)))
+    t_ax = np.arange(n_ir, dtype=np.float32) / SR
+    # Smooth build-up over first 8 ms, then exponential RT-like decay
+    env = (1.0 - np.exp(-t_ax / 0.006)) * np.exp(-4.2 * t_ax / decay)
+    tail = rng.standard_normal((n_ir, 2)).astype(np.float32) * env[:, None] * 0.16
+    tail[:int(0.004 * SR)] = 0.0
+    ir += tail
+
+    # Spectral shaping: studio HF wall absorption + LF rumble cut
+    n_fft = 1 << int(math.ceil(math.log2(n_ir * 2)))
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / SR)
+    lp = 1.0 / (1.0 + (freqs / f_cut) ** 2)
+    hp = (freqs ** 2) / (freqs ** 2 + f_hp ** 2)
+    H = (lp * hp).astype(np.float32)[:, None]
+    ir_f = np.fft.irfft(np.fft.rfft(ir, n=n_fft, axis=0) * H, n=n_fft, axis=0)[:n_ir].astype(np.float32)
+    # Normalize total wet IR energy so `mix` represents predictable wet-to-dry balance
+    nrm = float(np.sqrt(np.mean(np.sum(ir_f ** 2, axis=0))))
+    if nrm > 1e-6:
+        ir_f /= nrm
+    return ir_f
+
+
+def apply_room_ir(x, room_cfg, max_extra=0):
+    """Convolve stereo clip `x` with cached studio impulse response via fast FFT overlap-add, extending by up to
+    `max_extra` samples so reverb tails decay naturally after speech/SFX ends."""
+    if not len(x) or not room_cfg or room_cfg.get('mix', 0.0) <= 1e-4:
+        return x
+    mix_w = float(room_cfg['mix'])
+    ir = _studio_room_ir(room_cfg['preset'], round(float(room_cfg['decay']), 3))
+    ext = min(len(ir) - 1, max(0, int(max_extra)))
+    out_len = len(x) + ext
+    m_ir = len(ir)
+
+    block = 32768
+    n_fft = 1 << int(math.ceil(math.log2(min(len(x), block) + m_ir)))
+    H_ir = np.fft.rfft(ir, n=n_fft, axis=0)
+    step = n_fft - m_ir + 1
+    wet = np.zeros((len(x) + m_ir - 1, 2), np.float32)
+    for pos in range(0, len(x), step):
+        seg = x[pos:pos + step]
+        conv = np.fft.irfft(np.fft.rfft(seg, n=n_fft, axis=0) * H_ir, n=n_fft, axis=0)
+        end_p = min(len(wet), pos + len(seg) + m_ir - 1)
+        wet[pos:end_p] += conv[:end_p - pos].astype(np.float32)
+
+    out = np.zeros((out_len, 2), np.float32)
+    dry_g = math.sqrt(max(0.0, 1.0 - 0.5 * mix_w))
+    out[:len(x)] = x * dry_g
+    out += wet[:out_len] * mix_w
+    return out
+
+
+def _layer_peak_speed_and_x(film, L, tau, dt):
+    """Translational speed (px/s) and screen X center for `film.foley`, including fast IK/pin hand swings on stationary puppets."""
+    from . import render
+    vx, vy, _, spd = render.layer_velocity(film, L, tau)
+    pl = render.place(film, L, tau)
+    cx = float(pl[0]) if pl is not None else film.W * 0.5
+    if L['type'] == 'puppet' and L.get('pin_at') and pl is not None:
+        from . import puppet
+        t0 = max(L['in'], tau - dt)
+        t1 = min(L['out'], tau + dt)
+        if t1 - t0 > 1e-5:
+            p0 = puppet.targets(L, t0, film)
+            p1 = puppet.targets(L, t1, film)
+            pin_v = np.hypot(p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1]) * (float(pl[2]) / (t1 - t0))
+            k_max = int(np.argmax(pin_v))
+            if float(pin_v[k_max]) > spd:
+                spd = float(pin_v[k_max])
+                pt_w = render._points_to_screen(film, L, tau, p1[k_max:k_max + 1])
+                if pt_w is not None and len(pt_w):
+                    cx = float(pt_w[0, 0])
+    return spd, cx
+
+
+def synthesize_foley(film, n_total):
+    """Procedural velocity-driven aerodynamic Foley (`whoosh` / `cloth`) panned automatically to each layer's screen X."""
+    foley_specs = getattr(film, 'foley', None)
+    if not foley_specs or n_total <= 0:
+        return None
+    bus = np.zeros((n_total, 2), np.float32)
+    any_sound = False
+    rate = 100.0
+    dt_v = 0.5 / max(film.fps, 30.0)
+
+    for idx, fl in enumerate(foley_specs):
+        L = film._by_id.get(fl['layer'])
+        if L is None:
+            continue
+        ta = max(0.0, float(L['in']))
+        tb = min(float(film.duration), float(L['out']))
+        if tb <= ta + 0.03:
+            continue
+        m = max(3, int(math.ceil((tb - ta) * rate)) + 1)
+        ts = np.linspace(ta, tb, m, dtype=np.float64)
+        spds = np.zeros(m, np.float32)
+        cxs = np.full(m, film.W * 0.5, np.float32)
+        for j, tau in enumerate(ts):
+            spds[j], cxs[j] = _layer_peak_speed_and_x(film, L, float(tau), dt_v)
+
+        # 3-tap de-spike smoothing + attack/release envelope
+        if m >= 3:
+            spds[1:-1] = 0.25 * spds[:-2] + 0.50 * spds[1:-1] + 0.25 * spds[2:]
+        v_min, v_max = fl['min_speed'], max(fl['min_speed'] + 50.0, fl['max_speed'])
+        u_raw = np.clip((spds - v_min) / (v_max - v_min), 0.0, 1.0)
+        if float(u_raw.max()) <= 1e-4:
+            continue
+
+        # Smooth aerodynamic swell (20 ms attack, 60 ms release)
+        u_env = np.zeros_like(u_raw)
+        a_att = 1.0 - math.exp(-1.0 / (0.020 * rate))
+        a_rel = 1.0 - math.exp(-1.0 / (0.060 * rate))
+        cur = 0.0
+        for j in range(m):
+            target = float(u_raw[j])
+            cur += (target - cur) * (a_att if target > cur else a_rel)
+            u_env[j] = cur
+
+        n_seg = max(0, min(n_total - int(round(ta * SR)), int(round((tb - ta) * SR))))
+        if n_seg < 512:
+            continue
+        i0 = int(round(ta * SR))
+
+        # Overlap-add 20 ms Hann-windowed spectral-swept grains
+        win_n = 960  # 20 ms at 48 kHz
+        hop = win_n // 2
+        win = np.hanning(win_n).astype(np.float32)
+        freqs = np.fft.rfftfreq(win_n, 1.0 / SR)
+        f_safe = np.maximum(freqs, 20.0)
+        rng = np.random.default_rng((7919 + idx * 137 + fl['seed']) & 0xFFFFFFFF)
+        mono = np.zeros(n_seg + win_n, np.float32)
+
+        pitch = fl['pitch']
+        kind = fl['kind']
+        for pos in range(0, n_seg, hop):
+            u_pos = (pos + hop) / max(n_seg, 1) * (m - 1)
+            j0 = min(m - 1, int(u_pos))
+            j1 = min(m - 1, j0 + 1)
+            fr = u_pos - j0
+            ug = float(u_env[j0] * (1.0 - fr) + u_env[j1] * fr)
+            if ug <= 1e-3:
+                continue
+            noise = rng.standard_normal(win_n).astype(np.float32) * win
+            spec = np.fft.rfft(noise)
+            if kind == 'cloth':
+                f1 = pitch * (680.0 + 950.0 * ug)
+                f2 = pitch * (2300.0 + 1650.0 * ug)
+                b1 = np.exp(-0.5 * (np.log2(f_safe / f1) / 0.72) ** 2)
+                b2 = 0.65 * np.exp(-0.5 * (np.log2(f_safe / f2) / 0.60) ** 2)
+                H = (b1 + b2).astype(np.float32)
+            else:  # whoosh
+                f0 = pitch * (210.0 + 1280.0 * (ug ** 0.85))
+                bw_oct = 0.58 + 0.22 * ug
+                bell = np.exp(-0.5 * (np.log2(f_safe / f0) / bw_oct) ** 2)
+                air = 0.14 * (ug ** 1.5) * np.exp(-0.5 * (np.log2(f_safe / (f0 * 2.4)) / 0.85) ** 2)
+                H = (bell + air).astype(np.float32)
+            H[freqs < 70.0] *= (freqs[freqs < 70.0] / 70.0) ** 2
+            grain = np.fft.irfft(spec * H, n=win_n).astype(np.float32) * win
+            mono[pos:pos + win_n] += grain * (ug ** 1.30)
+
+        mono = mono[:n_seg]
+        pk = float(np.abs(mono).max())
+        if pk <= 1e-7:
+            continue
+        target_pk = (10.0 ** (fl['volume'] / 20.0)) * min(1.0, float(u_env.max()) * 1.25)
+        mono *= (target_pk / pk)
+
+        if fl['pan']:
+            p_ctrl = np.clip((cxs - film.W * 0.5) / max(film.W * 0.5, 1.0) * 0.92, -1.0, 1.0)
+            p_s = np.interp(np.linspace(0.0, m - 1, n_seg, dtype=np.float64), np.arange(m, dtype=np.float64), p_ctrl).astype(np.float32)
+            th = (p_s + 1.0) * (math.pi * 0.25)
+            bus[i0:i0 + n_seg, 0] += mono * np.cos(th).astype(np.float32) * math.sqrt(2.0) * 0.70710678
+            bus[i0:i0 + n_seg, 1] += mono * np.sin(th).astype(np.float32) * math.sqrt(2.0) * 0.70710678
+        else:
+            bus[i0:i0 + n_seg, 0] += mono * 0.70710678
+            bus[i0:i0 + n_seg, 1] += mono * 0.70710678
+        any_sound = True
+
+    return bus if any_sound else None
+
+
 ENV_RATE = 1000         # the duck envelope is shaped at 1 ms steps, then spread to samples (a sample-rate convolution of a
                         # whole film is 10¹² multiplications)
 
@@ -313,6 +565,11 @@ def mix(film, t0=0.0, t1=None):
         if i >= n or not len(x):
             continue
         x = x[:n - i]
+        if a.get('pan') is not None or a.get('pan_to'):
+            x = apply_pan(x, film, i / SR, a.get('pan'), a.get('pan_to'))
+        if a.get('room'):
+            x = apply_room_ir(x, a['room'], max_extra=n - i - len(x))
+            x = x[:n - i]
         dm = a.get('duck_music', 0.0)
         if dm and a['role'] != 'music':
             music_cuts.append((i, i + len(x), 0.0 if dm <= -59.0 else float(10 ** (dm / 20))))
@@ -326,6 +583,11 @@ def mix(film, t0=0.0, t1=None):
             if a['duck']:
                 x *= (1.0 - e_slice * (1.0 - 10 ** (a['duck'] / 20)))
         buses[a['role']][i:i + len(x)] += x
+    foley_bus = synthesize_foley(film, n)
+    if foley_bus is not None:
+        if getattr(film, 'room', None):
+            foley_bus = apply_room_ir(foley_bus, film.room, max_extra=0)[:n]
+        buses['fx'] += foley_bus
     if music_cuts and buses['music'].any():                    # smooth 80 ms ducking of music under insert clips (B-roll, quotes, reactions)
         m_ms = int(np.ceil(n * ENV_RATE / SR)) + 1
         gain_env = np.ones(n, np.float32)

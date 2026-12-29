@@ -236,6 +236,17 @@ def text_layout(fontname, size, text, align, line_height, tracking=0.0, features
 
 
 # ---------------- rasters ----------------
+def _srgb_to_lin255(rgb):
+    c = np.clip(np.asarray(rgb, np.float32) / 255.0, 0.0, 1.0)
+    return (np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4) * 255.0).astype(np.float32)
+
+
+def _lin_to_srgb255(lin):
+    v = np.maximum(np.asarray(lin, np.float32) / 255.0, 0.0)
+    s = np.where(v <= 0.0031308, v * 12.92, 1.055 * (v ** (1.0 / 2.4)) - 0.055)
+    return np.clip(s * 255.0, 0.0, 255.0).astype(np.float32)
+
+
 SEPIA = np.array([[0.393, 0.769, 0.189], [0.349, 0.686, 0.168], [0.272, 0.534, 0.131]], np.float32)
 
 
@@ -472,8 +483,8 @@ def _pre_cam_world_xy(film, L, t):
     return float(px), float(py)
 
 
-def camera_target_at(film, t):
-    """(tx, ty, tz_or_None) of camera.target at time t, or None"""
+def _raw_camera_target_at(film, t):
+    """Raw (tx, ty, tz_or_None) of camera.target at time `t` (supports layer id, `{layer, pin, offset}`, or point/formula)."""
     c = film.camera
     if c is None:
         return None
@@ -481,7 +492,20 @@ def camera_target_at(film, t):
         T = film._by_id.get(c['target_layer'])
         if T is not None:
             tx, ty = _pre_cam_world_xy(film, T, t)
-            return tx, ty, effective_z(T, t)
+            tpin = c.get('target_pin')
+            if tpin and T['type'] == 'puppet' and tpin in (T.get('pin_names') or ()):
+                from . import puppet
+                idx = T['pin_names'].index(tpin)
+                px_l, py_l = puppet.targets(T, t, film)[idx]
+                ax, ay = pivot_px(film, T, t)
+                sc = T['scale'].at(t)
+                sx, sy = sc if isinstance(sc, tuple) else (sc, sc)
+                rot = math.radians(T['rotation'].at(t)) if T.get('rotation') else 0.0
+                dx, dy = (px_l - ax) * sx, (py_l - ay) * sy
+                tx += dx * math.cos(rot) - dy * math.sin(rot)
+                ty += dx * math.sin(rot) + dy * math.cos(rot)
+            ox, oy = c.get('target_offset', (0.0, 0.0))
+            return tx + ox, ty + oy, effective_z(T, t)
     if c.get('target') is not None:
         tv = c['target'].at(t)
         if isinstance(tv, (list, tuple)) and len(tv) >= 2:
@@ -489,15 +513,170 @@ def camera_target_at(film, t):
     return None
 
 
+def _raw_camera_focus_z(film, t, raw_tg=None):
+    c = film.camera
+    if c is None:
+        return None
+    cues = c.get('focus_cues')
+    if cues:
+        chosen = cues[0][1]
+        for tc, val in cues:
+            if t >= tc - 1e-7:
+                chosen = val
+            else:
+                break
+        if isinstance(chosen, (int, float)):
+            return float(chosen)
+        T = film._by_id.get(chosen)
+        if T is not None:
+            zv = effective_z(T, t)
+            return float(zv) if zv is not None else 1000.0
+    if c.get('focus') is not None:
+        return float(c['focus'].at(t))
+    if raw_tg is None:
+        raw_tg = _raw_camera_target_at(film, t)
+    return raw_tg[2] if raw_tg is not None else None
+
+
+def _eval_camera_cinema(film, t):
+    """Deterministic fixed-step (120 Hz) Steadicam deadzone + speed/acceleration limiter + delayed critically-damped
+    Rack Focus puller, cached by checkpoints so random frame access and parallel blocks match bit-for-bit."""
+    c = film.camera
+    if c is None:
+        return None, None
+    dz_x, dz_y = c.get('deadzone', (0.0, 0.0))
+    vmax = c.get('max_speed')
+    amax = c.get('max_accel')
+    flag = c.get('focus_lag', 0.0)
+    needs_pan_sim = (dz_x > 1e-5 or dz_y > 1e-5 or vmax is not None or amax is not None) and (c.get('target_layer') or c.get('target') is not None)
+    needs_foc_sim = flag > 1e-4 and (c.get('focus_cues') or c.get('focus') is not None or c.get('target_layer') or c.get('target') is not None)
+    if not needs_pan_sim and not needs_foc_sim:
+        tg = _raw_camera_target_at(film, t)
+        return tg, _raw_camera_focus_z(film, t, tg)
+
+    DT = 1.0 / 120.0
+    STRIDE = 16
+    cache = c.setdefault('_cam_snaps', {})
+    if len(cache) > 512:
+        keep = {k: cache[k] for k in sorted(cache)[:64]}
+        cache.clear()
+        cache.update(keep)
+    if 0 not in cache:
+        tg0 = _raw_camera_target_at(film, 0.0)
+        cx0, cy0 = (tg0[0], tg0[1]) if tg0 is not None else (0.0, 0.0)
+        fz0 = _raw_camera_focus_z(film, 0.0, tg0)
+        fz0_v = float(fz0 if fz0 is not None else 1000.0)
+        cache[0] = (cx0, cy0, 0.0, 0.0, fz0_v, 0.0, tg0 is not None, fz0 is not None, fz0_v)
+
+    step_f = max(0.0, float(t) / DT)
+    k_lo = int(math.floor(step_f))
+    frac = step_f - k_lo
+    k_need = k_lo + (1 if frac > 1e-6 else 0)
+
+    cp = (k_lo // STRIDE) * STRIDE
+    while cp > 0 and cp not in cache:
+        cp -= STRIDE
+    st = cache[cp]
+    last_p = c.get('_cam_last')
+    if last_p is not None and cp < last_p[0] <= k_lo:
+        cp, st = last_p
+
+    st_lo = st if cp == k_lo else None
+    w0_f = 2.8 / max(flag, 0.005) if needs_foc_sim else 0.0
+
+    for s in range(cp + 1, k_need + 1):
+        tau = s * DT
+        cx, cy, vx, vy, fz, fv, has_tg, has_fz, fz_cmd = st
+        tg_s = _raw_camera_target_at(film, tau)
+        if needs_pan_sim and tg_s is not None:
+            has_tg = True
+            ex, ey = tg_s[0] - cx, tg_s[1] - cy
+            ux = 0.0 if abs(ex) <= dz_x else (ex - math.copysign(dz_x, ex))
+            uy = 0.0 if abs(ey) <= dz_y else (ey - math.copysign(dz_y, ey))
+            dist = math.hypot(ux, uy)
+            if dist > 1e-6:
+                dir_x, dir_y = ux / dist, uy / dist
+                want_spd = 9.0 * dist
+                if amax is not None:
+                    want_spd = min(want_spd, math.sqrt(max(0.0, 1.55 * amax * dist)))
+                if vmax is not None:
+                    want_spd = min(want_spd, vmax)
+                vdx, vdy = dir_x * want_spd, dir_y * want_spd
+            else:
+                vdx, vdy = 0.0, 0.0
+            dvx, dvy = vdx - vx, vdy - vy
+            if amax is not None:
+                dv_m = math.hypot(dvx, dvy)
+                max_dv = amax * DT
+                if dv_m > max_dv and dv_m > 1e-9:
+                    dvx, dvy = dvx / dv_m * max_dv, dvy / dv_m * max_dv
+            vx, vy = vx + dvx, vy + dvy
+            if vmax is not None:
+                vm = math.hypot(vx, vy)
+                if vm > vmax and vm > 1e-9:
+                    vx, vy = vx / vm * vmax, vy / vm * vmax
+            cx, cy = cx + vx * DT, cy + vy * DT
+        elif tg_s is not None:
+            has_tg = True
+            cx, cy = tg_s[0], tg_s[1]
+
+        fz_goal = _raw_camera_focus_z(film, tau, tg_s)
+        if needs_foc_sim and fz_goal is not None:
+            has_fz = True
+            # Smooth C2 S-curve focus puller: pre-ramp target command so lens breathing acceleration has zero kink
+            fz_cmd = fz_cmd + (float(fz_goal) - fz_cmd) * (1.0 - math.exp(-w0_f * 2.2 * DT))
+            err_f = fz - fz_cmd
+            ef = math.exp(-w0_f * DT)
+            c1, c2 = err_f, fv + w0_f * err_f
+            fz = fz_cmd + (c1 + c2 * DT) * ef
+            fv = (c2 - w0_f * (c1 + c2 * DT)) * ef
+        elif fz_goal is not None:
+            has_fz = True
+            fz = fz_cmd = float(fz_goal)
+
+        st = (cx, cy, vx, vy, fz, fv, has_tg, has_fz, fz_cmd)
+        if s % STRIDE == 0:
+            cache[s] = st
+        if s == k_lo:
+            st_lo = st
+
+    if st_lo is None:
+        st_lo = st
+    c['_cam_last'] = (k_lo, st_lo)
+    cx = st_lo[0] + frac * (st[0] - st_lo[0])
+    cy = st_lo[1] + frac * (st[1] - st_lo[1])
+    fz = st_lo[4] + frac * (st[4] - st_lo[4])
+    raw_now = _raw_camera_target_at(film, t)
+    tg_out = (cx, cy, raw_now[2] if raw_now is not None else None) if st[6] else None
+    fz_out = fz if st[7] else _raw_camera_focus_z(film, t, raw_now)
+    return tg_out, fz_out
+
+
+def camera_target_at(film, t):
+    """(tx, ty, tz_or_None) of camera.target at time t (after Steadicam deadzone & speed/accel limits), or None"""
+    return _eval_camera_cinema(film, t)[0]
+
+
+def camera_focus_at(film, t):
+    """Effective 2.5D focus plane Z at time t (after delayed Rack Focus puller), or None"""
+    return _eval_camera_cinema(film, t)[1]
+
+
 def camera_at(film, t):
     c = film.camera
     if c is None:
         return None
-    x, y, z = c['position'].at(t)
-    tg = camera_target_at(film, t)
+    cp = c['position'].at(t)
+    x, y, z = (cp[0], cp[1], 0.0) if len(cp) == 2 else cp
+    tg, foc_z = _eval_camera_cinema(film, t)
     if tg is not None:
         x, y = x + tg[0], y + tg[1]
-    return x, y, z, c['zoom'].at(t)
+    zoom = float(c['zoom'].at(t))
+    br = float(c.get('breathing', 0.0))
+    if abs(br) > 1e-6 and foc_z is not None:
+        fd = max(1.0, foc_z - z)
+        zoom *= (1.0 + br * (1000.0 - fd) / 1000.0)
+    return x, y, z, zoom
 
 
 def layer_velocity(film, L, t):
@@ -520,10 +699,14 @@ def layer_velocity(film, L, t):
         t0, t1 = t - dt, t + dt
 
     def pos3(tau):
-        px, py = L['position'].at(tau)[:2]
-        if L.get('shift') is not None:
-            dx_, dy_ = L['shift'].at(tau)
-            px, py = px + dx_, py + dy_
+        if L.get('physics') is not None and L['physics']['body'] == 'dynamic':
+            from . import physics2d
+            px, py, _ = physics2d.pose_at(film, L, tau)
+        else:
+            px, py = L['position'].at(tau)[:2]
+            if L.get('shift') is not None:
+                dx_, dy_ = L['shift'].at(tau)
+                px, py = px + dx_, py + dy_
         par = L.get('parent_layer')
         if par is not None:
             Mp = world_mat(film, par, tau)
@@ -598,6 +781,76 @@ def shape_path_point(film, L, t, u):
     stx = tx * co - ty * si
     sty = tx * si + ty * co
     return float(sx0), float(sy0), math.degrees(math.atan2(sty, stx))
+
+
+def _points_to_screen(film, L, t, pts, p=None):
+    """Map an (N, 2) array of content-px points of layer `L` at time `t` onto screen/frame px (N, 2), or None."""
+    if p is None:
+        p = place(film, L, t)
+    if p is None:
+        return None
+    pts = np.asarray(pts, float).reshape(-1, 2)
+    if p.mat is not None:
+        M = p.mat
+        z = pts @ M[2, :2] + M[2, 2]
+        if (z <= 1e-6).any():
+            return None
+        return (pts @ M[:2, :2].T + M[:2, 2]) / z[:, None]
+    cx, cy, s, _ = p
+    ax, ay = pivot_px(film, L, t)
+    rot = math.radians(p.rot if p.rot is not None else (L['rotation'].at(t) if L.get('rotation') else 0.0))
+    co, si = math.cos(rot), math.sin(rot)
+    dx, dy = pts[:, 0] - ax, pts[:, 1] - ay
+    return np.stack([cx + s * (dx * co - dy * si), cy + s * (dx * si + dy * co)], 1)
+
+
+def layer_point_world(film, L, t, at=None, anchor_uv=None, offset=(0.0, 0.0)):
+    """World/frame px (wx, wy) of a point on layer `L` at time `t` (respects parent chain, layout, scale, rotation,
+    3D turns and 2.5D camera; clamps `t` to L's active span when asked just outside it)."""
+    t_eval = min(max(t, L['in']), max(L['in'], L['out'] - 1e-4)) if not (L['in'] <= t < L['out']) else t
+    if at is not None:
+        lx, ly = float(at[0]), float(at[1])
+    elif anchor_uv is not None:
+        if L['type'] == 'shape':
+            b = shape_path(L, t_eval).computeTightBounds()
+            lx = float(b.left()) + float(anchor_uv[0]) * float(b.width())
+            ly = float(b.top()) + float(anchor_uv[1]) * float(b.height())
+        else:
+            bw, bh = content_size(film, L, t_eval)
+            lx, ly = float(anchor_uv[0]) * bw, float(anchor_uv[1]) * bh
+    else:
+        lx, ly = pivot_px(film, L, t_eval)
+    scr = _points_to_screen(film, L, t_eval, [[lx, ly]])
+    if scr is None:
+        wx, wy = _pre_cam_world_xy(film, L, t_eval)
+    else:
+        wx, wy = float(scr[0, 0]), float(scr[0, 1])
+    return wx + float(offset[0]), wy + float(offset[1])
+
+
+def world_to_layer(film, L, t, wx, wy):
+    """Inverse of `_points_to_screen`: map frame/world px `(wx, wy)` into layer `L`'s own content/picture px `(lx, ly)`."""
+    t_eval = min(max(t, L['in']), max(L['in'], L['out'] - 1e-4)) if not (L['in'] <= t < L['out']) else t
+    p = place(film, L, t_eval)
+    if p is None:
+        px, py = _pre_cam_world_xy(film, L, t_eval)
+        ax, ay = pivot_px(film, L, t_eval)
+        return ax + (float(wx) - px), ay + (float(wy) - py)
+    if p.mat is not None:
+        try:
+            inv = np.linalg.inv(p.mat)
+            v = inv @ np.array([float(wx), float(wy), 1.0])
+            if abs(v[2]) > 1e-9:
+                return float(v[0] / v[2]), float(v[1] / v[2])
+        except np.linalg.LinAlgError:
+            pass
+    cx, cy, s, _ = p
+    ax, ay = pivot_px(film, L, t_eval)
+    rot = math.radians(p.rot if p.rot is not None else (L['rotation'].at(t_eval) if L.get('rotation') else 0.0))
+    co, si = math.cos(rot), math.sin(rot)
+    inv_s = 1.0 / max(abs(s), 1e-9) * (-1.0 if s < 0 else 1.0)
+    dx, dy = (float(wx) - cx) * inv_s, (float(wy) - cy) * inv_s
+    return float(ax + dx * co + dy * si), float(ay - dx * si + dy * co)
 
 
 def text_word_box(film, L, t, query, occurrence=1):
@@ -869,6 +1122,10 @@ def corners(film, L, t):
     p = place(film, L, t)
     if p is None:
         return None
+    if L.get('shatter') is not None and not L.get('_shatter_capturing') and t >= L['shatter']['at'] - 1e-7:
+        from . import physics2d
+        sb = physics2d.shatter_bbox_world(film, L, p, t)
+        return None if sb is None else [(sb[0], sb[1]), (sb[2], sb[1]), (sb[0], sb[3]), (sb[2], sb[3])]
     if L['type'] == 'shape':
         b = shape_path(L, t).computeTightBounds()
         box = (b.left(), b.top(), b.right(), b.bottom())
@@ -902,7 +1159,8 @@ class Place(tuple):
 
 def generic(L):
     """does the layer need the matrix path (parent, pivot, [sx, sy], skew, 3D turn) instead of centre + scale + turn?"""
-    if L.get('parent_layer') is not None or L.get('pivot') is not None or L.get('skew') is not None or \
+    if (L.get('physics') is not None and L['physics']['body'] == 'dynamic') or \
+            L.get('parent_layer') is not None or L.get('pivot') is not None or L.get('skew') is not None or \
             L.get('rotation_x') is not None or L.get('rotation_y') is not None or L['type'] == 'group' or \
             L.get('corner_pin') is not None or L.get('tile'):
         return True
@@ -936,13 +1194,18 @@ def local_mat(film, L, t):
     if L.get('corner_pin') is not None:
         w, h = content_size(film, L, t)
         return homography(((0, 0), (w, 0), (0, h), (w, h)), np.asarray(L['corner_pin'].at(t), float).reshape(4, 2))
-    px, py = L['position'].at(t)
-    if L.get('shift') is not None:
-        dx_, dy_ = L['shift'].at(t)
-        px, py = px + dx_, py + dy_
+    if L.get('physics') is not None and L['physics']['body'] == 'dynamic':
+        from . import physics2d
+        px, py, rot_deg = physics2d.pose_at(film, L, t)
+        th = math.radians(rot_deg)
+    else:
+        px, py = L['position'].at(t)
+        if L.get('shift') is not None:
+            dx_, dy_ = L['shift'].at(t)
+            px, py = px + dx_, py + dy_
+        th = math.radians(L['rotation'].at(t)) if L.get('rotation') else 0.0
     sc = L['scale'].at(t)
     sx, sy = sc if isinstance(sc, tuple) else (sc, sc)
-    th = math.radians(L['rotation'].at(t)) if L.get('rotation') else 0.0
     kx = math.tan(math.radians(L['skew'].at(t))) if L.get('skew') else 0.0
     ax, ay = pivot_px(film, L, t)
     if L.get('reframe') is not None:                           # slid so that the person stands in the middle (kadr/reframe.py)
@@ -1041,10 +1304,7 @@ def camera_dof(film, L, p, t):
     ap = cam['aperture'].at(t)
     if ap <= 0:
         return 0.0
-    foc_z = cam['focus'].at(t) if cam.get('focus') is not None else None
-    if foc_z is None:
-        tg = camera_target_at(film, t)
-        foc_z = tg[2] if tg is not None else None
+    foc_z = camera_focus_at(film, t)
     if foc_z is None:
         return 0.0
     _, _, cz, _ = camera_at(film, t)
@@ -1125,6 +1385,9 @@ def bbox(film, L, t):
     p = place(film, L, t)
     if p is None:
         return None
+    if L.get('shatter') is not None and not L.get('_shatter_capturing') and t >= L['shatter']['at'] - 1e-7:
+        from . import physics2d
+        return physics2d.shatter_bbox_world(film, L, p, t)
     cx, cy, s, _ = p
     if p.mat is not None or L['type'] == 'group':             # through the matrix: the box's corners
         if L['type'] == 'group':
@@ -1410,7 +1673,8 @@ class Renderer:
         self._held, self._echoing, self._dim = set(), set(), 1.0   # layers on stepped time / drawing their echoes; an echo's faintness
         self._flat_fx = set()                              # layers whose layer-space effects the flat drawing applied
         self._ids = {L['id']: L for L in film.layers}
-        stencils = {m['src'] for L in film.layers for m in (L.get('mattes') or ([L['matte']] if L.get('matte') else []))}
+        stencils = {m['src'] for L in film.layers for m in (L.get('mattes') or ([L['matte']] if L.get('matte') else []))
+                    if m.get('mode') != 'popout'}
 
         def shown(L):                                          # `visible: false` hides a layer and what is parented to it
             while L is not None:
@@ -1447,6 +1711,7 @@ class Renderer:
         """a layer that looks the same on every frame it is on: nothing animated, no fade/wipe in progress, not footage"""
         if L['type'] in ('video', 'captions', 'comp', 'dust') + PLANES or L.get('matte') or L.get('mattes') or 'plugin' in L or self._moving_matrix(L) or \
                 L.get('text_expr') is not None or L.get('animate') or L.get('seq') is not None or \
+                (L.get('physics') is not None and L['physics']['body'] == 'dynamic') or L.get('shatter') is not None or \
                 (effective_z(L, t) is not None and self.f.camera is not None):
             return False
         if any(isinstance(v, Prop) and v.animated for fx in (L.get('effects') or []) for v in fx['p'].values()):
@@ -1480,14 +1745,17 @@ class Renderer:
 
     def frame_rgba(self, t):
         """premultiplied colour and alpha over a transparent ground — how a comp layer is rendered"""
+        is_lin = bool(getattr(self.f, 'linear_light', False))
         img = np.zeros((self.H, self.W, 3), np.float32)
         self.alpha = np.zeros((self.H, self.W, 1), np.float32)
         if self.f.background is not None:
-            img[:] = self.f.background
+            img[:] = _srgb_to_lin255(self.f.background) if is_lin else self.f.background
             self.alpha[:] = 1
         for L, p in self.order(t):
             self.layer(img, L, p, t)
         a, self.alpha = self.alpha, None
+        if is_lin:
+            img = _lin_to_srgb255(img / np.maximum(a, 1e-6)) * a
         return img, a
 
     def _covers(self, L, t):
@@ -1496,7 +1764,7 @@ class Renderer:
         full-screen insert costs a frame's time for nothing — found on the first real film, 16.11.2026)"""
         if L['type'] not in ('solid', 'comp') or L.get('blend', 'normal') != 'normal' or not L.get('visible', True) or L['z'] is not None:
             return False
-        if any(L.get(k) for k in ('matte', 'mask', 'filter', 'effects', 'echo', 'posterize', 'corner_pin', 'blur')) or L.get('parent_layer') is not None or 'pivot' in L:
+        if any(L.get(k) for k in ('matte', 'mask', 'filter', 'effects', 'echo', 'posterize', 'corner_pin', 'blur', 'shatter', 'physics')) or L.get('parent_layer') is not None or 'pivot' in L:
             return False
         if any(L.get(k) is not None and (L[k].animated or L[k].value) for k in ('rotation', 'skew', 'rotation_x', 'rotation_y')):
             return False
@@ -1545,7 +1813,9 @@ class Renderer:
             n += 1
         key = tuple(L['id'] for L, _ in layers[:n])
         cached = bool(n) and key in self._plates
-        img = self._plates[key].copy() if cached else np.full((self.H, self.W, 3), self.f.background, np.float32)
+        is_lin = bool(getattr(self.f, 'linear_light', False))
+        bg_init = _srgb_to_lin255(self.f.background) if is_lin else self.f.background
+        img = self._plates[key].copy() if cached else np.full((self.H, self.W, 3), bg_init, np.float32)
         for j, (L, p) in enumerate(layers):
             if j < n and cached:
                 continue
@@ -1556,6 +1826,18 @@ class Renderer:
             self.layer(img, L, p, t)
         if n == len(layers) and n and not cached:
             self._plates[key] = img.copy()
+        if getattr(self.f, 'filmic', None) is not None and self.ox == 0 and self.oy == 0:
+            from . import shader
+            fm = {**self.f.filmic, 'is_linear': 1.0 if is_lin else 0.0}
+            fxo = Fx(1.0, t, t, self.k, (0, 0), None, np.eye(2))
+            fxo.frame = (self.W, self.H)
+            ones = np.ones((self.H, self.W, 1), np.float32)
+            img, _, _ = shader.apply_numpy(
+                lambda im_g, pv_g, fx_g: shader.run(shader.internal('filmic_out'), im_g, pv_g, fx_g, grow=0, half=False),
+                img, ones, fm, fxo, None,
+            )
+        elif is_lin and self.ox == 0 and self.oy == 0:
+            img = _lin_to_srgb255(img)
         return img
 
     def layer(self, img, L, p, t):
@@ -1619,12 +1901,14 @@ class Renderer:
             bcov = J @ np.diag([bvx * bvx, bvy * bvy]) @ J.T
             bx, by = (v / 3 for v in cov_reach(bcov))
         dof = camera_dof(self.f, L, p, t) * k
-        if dof > 0.05:
+        cam_bokeh = (self.f.camera.get('bokeh') if self.f.camera is not None else None) if dof > 0.35 else None
+        if dof > 0.05 and cam_bokeh is None:
             bx, by = math.hypot(bx, dof), math.hypot(by, dof)
             if bcov is not None:
                 bcov = bcov + np.eye(2) * (dof * dof)
         fxs = [(fx, {n: (v.at(t) if isinstance(v, Prop) else v) for n, v in fx['p'].items()}) for fx in (L.get('effects') or [])]
-        reach = 3 * max(bx, by) + sum(fx['def'][2](pv, jmax if pv.get('space') == 'layer' else sk) for fx, pv in fxs if fx['def'][2])
+        bokeh_grow = (int(math.ceil(dof * max(1.0, 1.0 / cam_bokeh['anamorphic']))) + 2) if cam_bokeh is not None else 0
+        reach = 3 * max(bx, by) + bokeh_grow + sum(fx['def'][2](pv, jmax if pv.get('space') == 'layer' else sk) for fx, pv in fxs if fx['def'][2])
         reach += max([3 * sh['blur'].at(t) * (jmax if sh.get('space') == 'layer' else sk) / 2 +
                       (max(map(abs, sh['offset'].at(t))) + max(0.0, sh['spread'].at(t))) * max(sk, jmax) for sh in (L.get('shadow') or [])], default=0)
         M = None
@@ -1633,6 +1917,7 @@ class Renderer:
             M = self.layer_matte(mlist, t)
             if M is None:
                 return
+        is_lin = bool(getattr(self.f, 'linear_light', False))
         a_bg = None
         maps = []
         for fx, _ in fxs:
@@ -1641,7 +1926,8 @@ class Renderer:
             elif fx['map'] == 'backdrop':
                 if a_bg is None:
                     a_bg = self.alpha.copy() if self.alpha is not None else np.ones((self.H, self.W, 1), np.float32)
-                maps.append(np.concatenate([img.copy(), a_bg], -1))
+                bg_rgb = (_lin_to_srgb255(img / np.maximum(a_bg, 1e-6)) * a_bg if self.alpha is not None else _lin_to_srgb255(img)) if is_lin else img.copy()
+                maps.append(np.concatenate([bg_rgb, a_bg], -1))
             else:
                 maps.append(self.fx_map(fx['map'], t))
         self._pad = int(math.ceil(reach))                      # what lies just outside the frame still blurs/glows into it
@@ -1649,6 +1935,8 @@ class Renderer:
             if L['type'] == 'adjustment':                      # AE Adjustment Layer: snapshot of everything drawn underneath so far
                 a_snap = self.alpha.copy() if self.alpha is not None else np.ones((self.H, self.W, 1), np.float32)
                 rgb_snap = img / np.maximum(a_snap, 1e-6) if self.alpha is not None else img.copy()
+                if is_lin:
+                    rgb_snap = _lin_to_srgb255(rgb_snap)
                 ras = (0, 0, rgb_snap, a_snap, None)
             else:
                 n, h = self.mb_samples(L, t)
@@ -1687,6 +1975,17 @@ class Renderer:
             a = pm[..., 3:]
             rgb = pm[..., :3] / np.maximum(a, 1e-6)
             X0, Y0, key = X0 - Rx, Y0 - Ry, None
+        if cam_bokeh is not None:
+            from . import shader
+            fx_bk = Fx(sk, t, t - L['in'], self.k, (X0, Y0), self._raster_inv(L, p, t), J)
+            fx_bk.frame = (self.W, self.H)
+            bk_p = {'radius': float(dof * 1.35), 'anamorphic': cam_bokeh['anamorphic'],
+                    'highlights': cam_bokeh['highlights'], 'threshold': cam_bokeh['threshold']}
+            rgb, a, gx_b = shader.apply_numpy(
+                lambda im_g, pv_g, fx_g: shader.run(shader.internal('anamorphic_bokeh'), im_g, pv_g, fx_g, grow=bokeh_grow),
+                rgb, a, bk_p, fx_bk, None,
+            )
+            X0, Y0, key = X0 - gx_b, Y0 - gx_b, None
         if L.get('filter'):                                    # the layer's own picture through a CSS-like filter
             rgb = np.clip(apply_grade_f(rgb, [(k, v.at(t)) for k, v in L['filter']]), 0, 255)
             key = None
@@ -1697,6 +1996,7 @@ class Renderer:
                 continue
             fxo = Fx(sk, t, t - L['in'], self.k, (X0, Y0), self._raster_inv(L, p, t), J)
             fxo.frame = (self.W, self.H)
+            fxo.film, fxo.ox, fxo.oy = self.f, self.ox, self.oy
             if getattr(fx['def'][0], 'kadr_gpu', False):       # a shader: the same kernel the GPU renderer runs
                 fxo.pivot = self._fx_pivot(fxo.inv, p)
                 from . import shader
@@ -1751,8 +2051,11 @@ class Renderer:
                         self._shadows.clear()
                     self._shadows[skey] = (SX, SY, sa)
             mode, self.mode = getattr(self, 'mode', 'normal'), 'normal'
-            self._put(img, SX, SY, sa * (sop * op), np.array(sh['color'], np.float32), clip)
+            sh_col = _srgb_to_lin255(sh['color']) if is_lin else np.array(sh['color'], np.float32)
+            self._put(img, SX, SY, sa * (sop * op), sh_col, clip)
             self.mode = mode
+        if is_lin:
+            rgb = _srgb_to_lin255(rgb)
         if L['type'] == 'adjustment' and L.get('blend', 'normal') == 'normal' and not L.get('shadow'):
             # In-place canvas replacement: preserves exact semi-transparent alpha inside transparent comps/groups
             w_adj = np.full((self.H, self.W, 1), float(op), np.float32)
@@ -1869,6 +2172,9 @@ class Renderer:
         cx, cy, s, _ = p
         tc = t if tc is None else tc
         self._now = tc                                         # the time a drawer without t (text glyphs) needs
+        if L.get('shatter') is not None and not L.get('_shatter_capturing') and t >= L['shatter']['at'] - 1e-7:
+            from . import physics2d
+            return physics2d.draw_shatter(self, L, t, p)
         if L['type'] == 'group':
             return self.draw_group(L, t)
         if 'plugin' in L and L['plugin'][1] == 'gpu':          # a layer a shader draws, through whatever matrix it has
@@ -1895,10 +2201,32 @@ class Renderer:
             return 1, h
         # the path across the shutter in 8 pieces: a spin returns to where it began, and a jump cut (a hold key, a
         # punch-in made with a step in a formula) puts nearly all the travel into one piece — a cut is never blurred
-        cs = [c0] + [corners(self.f, L, t - h + 2 * h * j / 8) for j in range(1, 8)] + [c1]
+        ts_grid = [t - h + 2 * h * j / 8 for j in range(9)]
+        cs = [c0] + [corners(self.f, L, ts_grid[j]) for j in range(1, 8)] + [c1]
         if any(c is None for c in cs):
             return 1, h
         segs = [max(math.dist(a, b) for a, b in zip(p_, q_)) for p_, q_ in zip(cs, cs[1:])]
+        outer_d = sum(segs)
+        puppet_v_only = False
+        if L['type'] == 'puppet' and L.get('pin_at'):
+            # A puppet's outer frame may stand completely still while a hand or limb swings fast on pins / IK:
+            # measure true screen-space travel of the deformed mesh vertices across the same 8 shutter pieces.
+            from . import puppet
+            tos = [puppet.targets(L, tau, self.f) for tau in ts_grid]
+            max_pin_step = max(float(np.abs(tos[j + 1] - tos[j]).max()) for j in range(8))
+            if max_pin_step > 0.75:
+                pup = puppet.puppet_of(L)
+                if L.get('rigid'):
+                    from . import avatar
+                    pts_s = [_points_to_screen(self.f, L, ts_grid[j], avatar.solve_puppet(pup, L, tos[j])) for j in range(9)]
+                else:
+                    pts_s = [_points_to_screen(self.f, L, ts_grid[j], pup.solve(tos[j])) for j in range(9)]
+                if all(ps is not None for ps in pts_s):
+                    for j in range(8):
+                        v_seg = float(np.hypot(pts_s[j + 1][:, 0] - pts_s[j][:, 0], pts_s[j + 1][:, 1] - pts_s[j][:, 1]).max())
+                        if v_seg > segs[j]:
+                            segs[j] = v_seg
+                            puppet_v_only = True
         d = sum(segs)
         if d * self.k > 2 * mb['step'] and max(segs) > 0.6 * d:
             return 1, h
@@ -1919,7 +2247,8 @@ class Renderer:
                 area = abs(sum(q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1] for i in range(4))) / 2
                 step = max(step, 0.75 * sig * math.sqrt(area / (w_ * h_)) * self.k)
         n = int(math.ceil(d * self.k / step))
-        return (1 if n <= 1 else min(mb['max'], n)), h
+        cap_n = min(mb['max'], 8) if (L['type'] == 'puppet' and max(segs) > 0.5) else mb['max']
+        return (1 if n <= 1 else min(cap_n, n)), h
 
     def _motion_blur(self, L, t, n, h):
         """n placements spread evenly over the shutter, each drawn and averaged (premultiplied) into one raster"""
@@ -1939,7 +2268,13 @@ class Renderer:
             if r is None:
                 continue
             X0, Y0, rgb, a, _ = r
-            pm = np.concatenate([np.asarray(rgb, np.float32) * a, np.broadcast_to(a, a.shape[:2] + (1,))], -1)
+            rgb_f = np.asarray(rgb, np.float32)
+            if getattr(self.f, 'linear_light', False):
+                c01 = np.clip(rgb_f / 255.0, 0.0, 1.0)
+                lin = np.where(c01 <= 0.04045, c01 / 12.92, ((c01 + 0.055) / 1.055) ** 2.4) * 255.0
+                pm = np.concatenate([lin * a, np.broadcast_to(a, a.shape[:2] + (1,))], -1)
+            else:
+                pm = np.concatenate([rgb_f * a, np.broadcast_to(a, a.shape[:2] + (1,))], -1)
             if acc is None:
                 acc, box = pm.copy(), [X0, Y0, X0 + pm.shape[1], Y0 + pm.shape[0]]
                 continue
@@ -1954,7 +2289,12 @@ class Renderer:
             return None
         acc /= got
         a = acc[..., 3:]
-        return box[0], box[1], acc[..., :3] / np.maximum(a, 1e-6), a, None
+        out_rgb = acc[..., :3] / np.maximum(a, 1e-6)
+        if getattr(self.f, 'linear_light', False):
+            v01 = np.maximum(out_rgb / 255.0, 0.0)
+            s01 = np.where(v01 <= 0.0031308, v01 * 12.92, 1.055 * (v01 ** (1.0 / 2.4)) - 0.055)
+            out_rgb = np.clip(s01 * 255.0, 0.0, 255.0)
+        return box[0], box[1], out_rgb, a, None
 
     def draw_shader(self, L, t, p):
         """a layer drawn by a shader (kadr/shader.py: `type: shader`, flare, light_leak…): the shader runs over the
@@ -2013,11 +2353,89 @@ class Renderer:
             acc = m if acc is None else (acc * m)
         return acc
 
+    def _popout_free_rgba(self, S, p_s, mt, t):
+        """Rasterize the breakout half-plane of `popout` in `S`'s own 2D/3D plane (clipped against the camera near plane
+        so steep 3D perspective never wraps across the horizon) → premultiplied uint8 (H, W, 4) or None."""
+        import skia
+        inv = self._raster_inv(S, p_s, t)
+        if inv is None:
+            return None
+        try:
+            M_s = np.linalg.inv(inv)
+        except np.linalg.LinAlgError:
+            return None
+        if S['type'] == 'shape':
+            b = shape_path(S, t).computeTightBounds()
+            x0, y0, x1, y1 = float(b.left()), float(b.top()), float(b.right()), float(b.bottom())
+        else:
+            w, h = content_size(self.f, S, t)
+            x0, y0, x1, y1 = 0.0, 0.0, float(w), float(h)
+        bw, bh = x1 - x0, y1 - y0
+        sp = float(mt['split'].at(t))
+        EXT = 8000.0
+        side = mt['side']
+        if side == 'top':
+            cut = y0 + (sp * bh if 0.0 <= sp <= 1.0 else sp)
+            quad = ((x0 - EXT, y0 - EXT), (x1 + EXT, y0 - EXT), (x1 + EXT, cut), (x0 - EXT, cut))
+        elif side == 'bottom':
+            cut = y0 + (sp * bh if 0.0 <= sp <= 1.0 else sp)
+            quad = ((x0 - EXT, cut), (x1 + EXT, cut), (x1 + EXT, y1 + EXT), (x0 - EXT, y1 + EXT))
+        elif side == 'left':
+            cut = x0 + (sp * bw if 0.0 <= sp <= 1.0 else sp)
+            quad = ((x0 - EXT, y0 - EXT), (cut, y0 - EXT), (cut, y1 + EXT), (x0 - EXT, y1 + EXT))
+        else:
+            cut = x0 + (sp * bw if 0.0 <= sp <= 1.0 else sp)
+            quad = ((cut, y0 - EXT), (x1 + EXT, y0 - EXT), (x1 + EXT, y1 + EXT), (cut, y1 + EXT))
+
+        hpts = [M_s @ np.array([qx, qy, 1.0]) for qx, qy in quad]
+        clipped = []
+        for ah, bh_ in zip(hpts, hpts[1:] + hpts[:1]):
+            ia, ib = ah[2] >= 1e-3, bh_[2] >= 1e-3
+            if ia:
+                clipped.append(ah)
+            if ia != ib:
+                u = (1e-3 - ah[2]) / (bh_[2] - ah[2])
+                clipped.append(ah + u * (bh_ - ah))
+        if len(clipped) < 3:
+            return None
+
+        buf = np.zeros((self.H, self.W, 4), np.uint8)
+        surf = skia.Surface(buf, colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)
+        c = surf.getCanvas()
+        path = skia.Path()
+        pts2 = [(float(v[0] / v[2]), float(v[1] / v[2])) for v in clipped]
+        path.moveTo(pts2[0][0], pts2[0][1])
+        for px, py in pts2[1:]:
+            path.lineTo(px, py)
+        path.close()
+        paint = skia.Paint(AntiAlias=True, Color=skia.ColorWHITE, Style=skia.Paint.kFill_Style)
+        sig = float(mt.get('feather', 0.0)) * self.k * 0.5
+        if sig > 0.25:
+            paint.setMaskFilter(skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, sig))
+        c.drawPath(path, paint)
+        surf.flushAndSubmit()
+        return buf
+
     def matte(self, mt, t):
         """a track matte (After Effects): another layer, drawn into its own frame, decides where this one shows —
-        by its alpha or its brightness, or the inverse. None: nothing shows."""
+        by its alpha or its brightness, or the inverse (or `popout`: frame silhouette unioned with a 3D breakout half-plane)."""
         S = self._ids[mt['src']]
         p = place(self.f, S, t) if S['type'] != 'camera' else None
+        if mt['mode'] == 'popout':
+            if p is None:
+                return None
+            img, alpha = np.zeros((self.H, self.W, 3), np.float32), self.alpha
+            self.alpha = np.zeros((self.H, self.W, 1), np.float32)
+            try:
+                self.layer(img, S, p, t)
+                v = np.clip(self.alpha[..., 0], 0.0, 1.0)
+            finally:
+                self.alpha = alpha
+            free_buf = self._popout_free_rgba(S, p, mt, t)
+            if free_buf is not None:
+                af = free_buf[..., 3].astype(np.float32) / 255.0
+                v = np.clip(v + af - v * af, 0.0, 1.0)
+            return v
         inv = mt['mode'].endswith('_inverted')
         if p is None:
             return np.ones((self.H, self.W), np.float32) if inv else None
@@ -2184,7 +2602,10 @@ class Renderer:
             self.ox, self.oy, self.W, self.H = view
         if not a.any():
             return None
-        return x0, y0, img / np.maximum(a, 1e-6), a, None
+        out_c = img / np.maximum(a, 1e-6)
+        if getattr(self.f, 'linear_light', False):
+            out_c = _lin_to_srgb255(out_c)
+        return x0, y0, out_c, a, None
 
     # ---------- the matrix path: mirrored, stretched, skewed, parented or turned in 3D ----------
     def draw_matrix(self, L, t, M, cx, cy):
@@ -2373,9 +2794,19 @@ class Renderer:
         # across one frame all reuse one drawing of the frame's own moment (drawn for a view grown by 6 %, so the
         # camera's travel within the shutter stays inside it): v1 drew it again for each of up to 32 samples — 30-150 s
         # and 6 GB a frame on a reel's zoom
-        tf = round(t * self.f.fps) / self.f.fps
         view = self._particle_view(M, L)
-        key = (L['id'], tf, sc)
+        pup_to, pup_stamp = None, None
+        if L['type'] == 'puppet':
+            # A puppet has no internal shutter integrator: evaluate its mesh at the exact sub-shutter time `t`
+            # (not quantized `tf`), caching by solved pin/face/take stamp so still frames reuse one GPU upload.
+            from . import puppet
+            pup_to = puppet.targets(L, t, self.f)
+            pup_stamp = puppet.state_stamp(self.f, L, t, pup_to)
+            key = (L['id'], pup_stamp, sc)
+            tf = t
+        else:
+            tf = round(t * self.f.fps) / self.f.fps
+            key = (L['id'], tf, sc)
         hit = getattr(self, '_pcache', None)
         if not (hit and hit[0] == key and (view is None) == (hit[1] is None)
                 and (view is None or (view[0] >= hit[1][0] and view[1] >= hit[1][1] and view[2] <= hit[1][2] and view[3] <= hit[1][3]))):
@@ -2388,7 +2819,30 @@ class Renderer:
                 from . import scene3d
                 k3 = self._mscale(M, (0, 0, *L['psize']))        # its own size unless the layer is shown larger (then up to twice)
                 k3 = 1.0 if k3 < 1.02 else min(2.0, k3)
-                a = scene3d.picture(L, L['time'].at(tf) if L.get('time') is not None else tf, self.f.fps, k3)
+                occ_a = None
+                if L.get('occlude_by') is not None:
+                    occ_m = self.matte({'src': L['occlude_by']['layer'], 'mode': 'alpha'}, t)
+                    if occ_m is not None:
+                        import skia
+                        m_arr = occ_m.download()[..., 0] if hasattr(occ_m, 'download') else np.asarray(occ_m, np.float32)
+                        w3, h3 = (max(2, int(round(v * k3))) for v in L['psize'])
+                        a8 = np.clip(np.round(m_arr * 255.0), 0, 255).astype(np.uint8)
+                        im_m = skia.Image.fromarray(np.ascontiguousarray(np.repeat(a8[..., None], 4, -1)),
+                                                    colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType, copy=True)
+                        obuf = np.zeros((h3, w3, 4), np.uint8)
+                        osurf = skia.Surface(obuf, colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)
+                        oc = osurf.getCanvas()
+                        # Map raster matte (self.W x self.H) back into scene3d buffer (w3 x h3) via (M @ S(1/k3))^-1
+                        M_s3 = M @ np.diag([1.0 / k3, 1.0 / k3, 1.0])
+                        try:
+                            inv_s3 = np.linalg.inv(M_s3)
+                            oc.concat(skia_matrix(inv_s3))
+                            oc.drawImage(im_m, 0, 0, skia.SamplingOptions(skia.FilterMode.kLinear))
+                            osurf.flushAndSubmit()
+                            occ_a = obuf[..., 3].astype(np.float32) / 255.0
+                        except np.linalg.LinAlgError:
+                            occ_a = None
+                a = scene3d.picture(L, L['time'].at(tf) if L.get('time') is not None else tf, self.f.fps, k3, occlude_alpha=occ_a)
                 # the core's colour is already times its coverage (samples added up over nothing): multiplying it by the
                 # alpha once more darkened every edge that stood against the film behind — a white letter's edge pixel of
                 # coverage 0.36 came out 0.17 (found by test_extrude.py against the same letter drawn flat)
@@ -2399,7 +2853,7 @@ class Renderer:
                 got = svg.render(L, sc, tf)
             elif L['type'] == 'puppet':                        # a picture bent by pins
                 from . import puppet
-                got = puppet.render(self.f, L, tf, sc)
+                got = puppet.render(self.f, L, t, sc, view=view, to=pup_to)
             elif L['type'] == 'chart':                         # bars, a line, a pie from numbers
                 from . import chart
                 got = chart.render(self.f, L, tf, sc)
@@ -2414,7 +2868,9 @@ class Renderer:
         if got is None:
             return None
         bx0, by0, bw, bh, im = got
-        return self._project(L, im, bw, bh, M @ np.array([[1, 0, bx0], [0, 1, by0], [0, 0, 1.0]]), False)
+        still = bool(L['type'] == 'puppet' and not self._sampling and pup_stamp is not None
+                     and puppet.state_stamp(self.f, L, t + 1e-3) == pup_stamp)
+        return self._project(L, im, bw, bh, M @ np.array([[1, 0, bx0], [0, 1, by0], [0, 0, 1.0]]), still)
 
     def _particle_view(self, M, L):
         """the part of the layer's plane the frame can see (content px, padded by a few cells), so a picture zoomed far
